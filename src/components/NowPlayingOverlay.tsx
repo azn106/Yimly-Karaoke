@@ -110,13 +110,26 @@ export default function NowPlayingOverlay({ mode = 'overlay' }: { mode?: 'overla
     }
   }, [queueIndex, currentSong?.id, isExpanded, isBrowsing]);
 
+  const [isDocumentVisible, setIsDocumentVisible] = useState(() => (
+    typeof document === 'undefined' ? true : !document.hidden
+  ));
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVisibilityChange = () => setIsDocumentVisible(!document.hidden);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+
+  const shouldAnimateArtwork = isPlaying && isDocumentVisible && (mode === 'panel' || isExpanded);
+
   // Audio-Reactive Radar Border: a continuous clockwise conic sweep, with each
   // detected transient launching a brighter, expanding halo ripple.
   useEffect(() => {
     const previousTransient = previousTransientRef.current;
     previousTransientRef.current = transientLevel;
 
-    if (!isPlaying) {
+    if (!shouldAnimateArtwork) {
       pulseRef.current = 0;
       smoothPulseRef.current = 0;
       if (pulseFrameRef.current) cancelAnimationFrame(pulseFrameRef.current);
@@ -178,7 +191,7 @@ export default function NowPlayingOverlay({ mode = 'overlay' }: { mode?: 'overla
       };
       pulseFrameRef.current = requestAnimationFrame(animatePulse);
     }
-  }, [transientLevel, isPlaying]);
+  }, [transientLevel, shouldAnimateArtwork]);
 
   useEffect(() => () => {
     if (pulseFrameRef.current) cancelAnimationFrame(pulseFrameRef.current);

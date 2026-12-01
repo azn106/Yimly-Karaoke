@@ -9,11 +9,11 @@ import * as mm from 'music-metadata';
 import { parseArtists, getOrCreateArtist, syncSongArtists, normalizeMultiArtistsInDatabase, cleanupOrphanedRecords } from './artist-utils.js';
 export { parseArtists, getOrCreateArtist, syncSongArtists, normalizeMultiArtistsInDatabase, cleanupOrphanedRecords };
 import { isLrcContentValid } from './lyrics.js';
+import { resolveDataDir } from './paths.js';
 
 // Setup artwork cache directory
 export function getArtworkDir(): string {
-  const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.resolve(process.cwd(), 'data');
-  return path.join(dataDir, 'artwork');
+  return path.join(resolveDataDir(), 'artwork');
 }
 
 /**
@@ -591,6 +591,30 @@ export async function reconcileDuplicateSongs(libraryId: number, filterTitle?: s
   const libSongs = await db.select().from(songs).where(eq(songs.libraryId, libraryId));
   if (libSongs.length <= 1) return 0;
 
+  // Batch-load all song_artists and artist names for this library to avoid N+1 queries
+  const libSongIds = libSongs.map(s => s.id);
+  const allSongArtistRows = libSongIds.length > 0
+    ? await db.select().from(songArtists).where(inArray(songArtists.songId, libSongIds))
+    : [];
+
+  const songArtistIdsBySong = new Map<number, number[]>();
+  const allArtistIdSet = new Set<number>();
+  for (const s of libSongs) {
+    if (s.artistId) allArtistIdSet.add(s.artistId);
+  }
+  for (const row of allSongArtistRows) {
+    allArtistIdSet.add(row.artistId);
+    const list = songArtistIdsBySong.get(row.songId) || [];
+    list.push(row.artistId);
+    songArtistIdsBySong.set(row.songId, list);
+  }
+
+  const allArtistIds = Array.from(allArtistIdSet);
+  const artistRows = allArtistIds.length > 0
+    ? await db.select({ id: artists.id, name: artists.name }).from(artists).where(inArray(artists.id, allArtistIds))
+    : [];
+  const artistNameById = new Map<number, string>(artistRows.map(a => [a.id, a.name.toLowerCase().trim()]));
+
   // Group songs by (artistKey, normalizedTitle)
   const groups = new Map<string, typeof libSongs>();
 
@@ -600,18 +624,13 @@ export async function reconcileDuplicateSongs(libraryId: number, filterTitle?: s
     }
 
     const normTitle = normalizeSongTitle(song.title);
-    
-    // Get all artist IDs for this song
-    const songArtistRows = await db.select().from(songArtists).where(eq(songArtists.songId, song.id));
-    const artistIdList = songArtistRows.length > 0 ? songArtistRows.map(sa => sa.artistId) : [song.artistId];
-    
-    // Fetch artist names for normalized comparison
+    const mappedArtistIds = songArtistIdsBySong.get(song.id);
+    const artistIdList = mappedArtistIds && mappedArtistIds.length > 0 ? mappedArtistIds : [song.artistId];
+
     const artistNames: string[] = [];
     for (const aId of Array.from(new Set(artistIdList))) {
-      const a = await db.select().from(artists).where(eq(artists.id, aId)).limit(1);
-      if (a.length > 0) {
-        artistNames.push(a[0].name.toLowerCase().trim());
-      }
+      const name = artistNameById.get(aId);
+      if (name) artistNames.push(name);
     }
     const artistKey = artistNames.sort().join(';') || `id_${song.artistId}`;
     const groupKey = `${artistKey}|${normTitle}`;
@@ -1157,12 +1176,9 @@ export async function removeSingleFile(libraryId: number, filePath: string): Pro
       const instStillExists = curr.instrumentalAudioPath && curr.instrumentalAudioPath !== filePath && fsSync.existsSync(curr.instrumentalAudioPath);
 
       if (!mainStillExists && !instStillExists) {
-        // A watcher delete event confirms that a tracked audio file was removed while
-        // the library watcher is active. If no alternate audio variant remains, remove
-        // the song row; related lyrics, playlist entries, favourites, queue items, and
-        // artist links are removed by their song foreign-key cascades.
-        console.log(`[Scanner] Removing song ID ${curr.id} ("${curr.title}") because no audio variants remain.`);
-        await db.delete(songs).where(eq(songs.id, curr.id));
+        // Data-loss safeguard: preserve the song record and its playlists, favorites,
+        // lyrics, and relationships even when files temporarily disappear or are renamed/moved.
+        console.log(`[Scanner] Preserving song ID ${curr.id} ("${curr.title}") because audio files are inaccessible (data-loss safeguard).`);
       } else if (!mainStillExists && instStillExists) {
         // Main removed, instrumental remains (never promote instrumental to mainAudioPath)
         await db.update(songs).set({

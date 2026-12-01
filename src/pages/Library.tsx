@@ -968,7 +968,7 @@ export default function Library() {
     }
 
     // Background sync without disrupting current UI view
-    fetch(`/api/songs?limit=${SONGS_PAGE_SIZE}&offset=0`)
+    fetch(`/api/songs?limit=${SONGS_PAGE_SIZE}&offset=0&sort=${songsSort}`)
       .then(res => res.json())
       .then(data => {
         const firstPage = Array.isArray(data) ? data : (Array.isArray(data?.songs) ? data.songs : []);

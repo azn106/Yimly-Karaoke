@@ -3,13 +3,9 @@ import jwt from 'jsonwebtoken';
 import { db } from '../db/index.js';
 import { users } from '../db/schema.js';
 import { eq } from 'drizzle-orm';
+import { getAuthCookieOptions, getJwtSecret } from '../lib/auth-config.js';
 
-const isTestEnv = process.env.NODE_ENV === 'test' || Boolean(process.env.DATA_DIR?.includes('test'));
-const DETERMINISTIC_TEST_JWT_SECRET = 'yimly_deterministic_test_jwt_secret_ci_only_32_bytes_safe';
-const JWT_SECRET = process.env.JWT_SECRET || (isTestEnv ? DETERMINISTIC_TEST_JWT_SECRET : undefined);
-if (!JWT_SECRET) {
-  throw new Error('JWT_SECRET must be set in environment variables');
-}
+const debugAuth = process.env.DEBUG_AUTH === '1';
 
 
 export interface AuthenticatedRequest extends Request {
@@ -80,20 +76,26 @@ export const isPublicRoute = (req: Request): boolean => {
 
 export const requireAuth = async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
   const isExempt = isPublicRoute(req);
-  console.log(`[AUTH] request to ${req.originalUrl} (public exempt: ${isExempt})`);
+  if (debugAuth) {
+    console.log(`[AUTH] request to ${req.originalUrl} (public exempt: ${isExempt})`);
+  }
   const token = req.cookies?.yimly_token || req.headers.authorization?.split(' ')[1];
 
   if (!token) {
     if (isExempt) {
-      console.log(`[AUTH] public exempt route ${req.method} ${req.originalUrl} allowed without token`);
+      if (debugAuth) {
+        console.log(`[AUTH] public exempt route ${req.method} ${req.originalUrl} allowed without token`);
+      }
       return next();
     }
-    console.log(`[AUTH] authenticated-user failure: No token found. Cookies present: ${Object.keys(req.cookies || {})}`);
+    if (debugAuth) {
+      console.log(`[AUTH] authenticated-user failure: No token found. Cookies present: ${Object.keys(req.cookies || {})}`);
+    }
     return res.status(401).json({ error: 'Unauthorized' });
   }
 
   try {
-    const decoded = jwt.verify(token, JWT_SECRET) as any;
+    const decoded = jwt.verify(token, getJwtSecret()) as any;
     const userResult = await db.select({
       id: users.id,
       username: users.username,
@@ -104,24 +106,25 @@ export const requireAuth = async (req: AuthenticatedRequest, res: Response, next
       if (isExempt) {
         return next();
       }
-      console.log(`[AUTH] authenticated-user failure: User not found in DB`);
+      if (debugAuth) {
+        console.log('[AUTH] authenticated-user failure: User not found in DB');
+      }
       return res.status(401).json({ error: 'Unauthorized' });
     }
 
-    console.log(`[AUTH] authenticated-user success: user ${userResult[0].username} authenticated`);
+    if (debugAuth) {
+      console.log(`[AUTH] authenticated-user success: user ${userResult[0].username} authenticated`);
+    }
     req.user = userResult[0];
     next();
   } catch (error) {
     if (isExempt) {
       return next();
     }
-    console.log(`[AUTH] authenticated-user failure: JWT verify failed - ${(error as Error).message}. Token prefix: ${token?.substring(0, 10)}`);
-    res.clearCookie('yimly_token', {
-      httpOnly: true,
-      secure: true,
-      sameSite: 'none',
-      partitioned: true
-    });
+    if (debugAuth) {
+      console.log(`[AUTH] authenticated-user failure: JWT verify failed - ${(error as Error).message}`);
+    }
+    res.clearCookie('yimly_token', getAuthCookieOptions(req));
     return res.status(401).json({ error: 'Unauthorized' });
   }
 };

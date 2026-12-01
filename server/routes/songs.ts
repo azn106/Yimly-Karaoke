@@ -5,8 +5,9 @@ import { eq, like, or, inArray, asc, desc, and, sql } from 'drizzle-orm';
 import { requireAuth, requireAdmin, AuthenticatedRequest } from '../middleware/auth.js';
 import { replaceSongRecordingSource, replaceSongInstrumental, getReplacementJob, getActiveSongReplacement, getLatestSongReplacement, getActiveSongReplacements } from '../lib/source-replacement.js';
 import { formatArtistDisplay, cleanupOrphanedRecords } from '../lib/artist-utils.js';
-import { broadcastSongOffsetToRooms } from '../ws/index.js';
+import { broadcastSongOffsetToRooms, getRoomState } from '../ws/index.js';
 import { isLrcContentValid } from '../lib/lyrics.js';
+import { resolveDataDir } from '../lib/paths.js';
 import fs from 'fs';
 import path from 'path';
 
@@ -351,7 +352,7 @@ router.get('/:id/artwork', async (req, res) => {
       return res.status(404).json({ error: 'No embedded artwork found for this track' });
     }
 
-    const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.resolve(process.cwd(), 'data');
+    const dataDir = resolveDataDir();
     const safeFilename = path.basename(artworkFilename);
     const filePath = path.join(dataDir, 'artwork', safeFilename);
 
@@ -769,21 +770,33 @@ router.get('/:id/lyrics/offset', async (req, res) => {
   }
 });
 
+const MAX_OFFSET_MS = 60000;
+const MAX_LRC_UPLOAD_BYTES = 2 * 1024 * 1024;
+
+function parseBoundedOffsetMs(val: unknown): number | null {
+  if (val === undefined || val === null || val === '' || typeof val === 'boolean') return null;
+  const num = Number(val);
+  if (!Number.isFinite(num)) return null;
+  const rounded = Math.round(num);
+  if (rounded < -MAX_OFFSET_MS || rounded > MAX_OFFSET_MS) return null;
+  return rounded;
+}
+
 const updateSongLyricOffset = async (req: any, res: any) => {
   try {
     const id = parseInt(req.params.id);
     if (isNaN(id)) return res.status(400).json({ error: 'Invalid song ID' });
 
     const format = req.body?.format === 'elrc' ? 'elrc' : (req.body?.format === 'lrc' ? 'lrc' : undefined);
-    const rawOffset = req.body?.offset !== undefined 
-      ? req.body.offset 
+    const rawOffset = req.body?.offset !== undefined
+      ? req.body.offset
       : (format === 'elrc' ? req.body?.elrcOffset : (format === 'lrc' ? req.body?.lrcOffset : req.body?.lyricOffset));
 
-    if (rawOffset === undefined || isNaN(Number(rawOffset))) {
-      return res.status(400).json({ error: 'Offset must be a valid number in milliseconds' });
+    const offset = parseBoundedOffsetMs(rawOffset);
+    if (offset === null) {
+      return res.status(400).json({ error: `Offset must be a finite number between -${MAX_OFFSET_MS} and ${MAX_OFFSET_MS} milliseconds` });
     }
 
-    const offset = Math.round(Number(rawOffset));
     const existing = await db.select({
       id: songs.id,
       lrcOffset: songs.lrcOffset,
@@ -805,11 +818,19 @@ const updateSongLyricOffset = async (req: any, res: any) => {
       updateObj.lrcOffset = offset;
     } else {
       if (req.body?.lrcOffset !== undefined) {
-        newLrcOffset = Math.round(Number(req.body.lrcOffset));
+        const parsedLrc = parseBoundedOffsetMs(req.body.lrcOffset);
+        if (parsedLrc === null) {
+          return res.status(400).json({ error: `lrcOffset must be a finite number between -${MAX_OFFSET_MS} and ${MAX_OFFSET_MS} milliseconds` });
+        }
+        newLrcOffset = parsedLrc;
         updateObj.lrcOffset = newLrcOffset;
       }
       if (req.body?.elrcOffset !== undefined) {
-        newElrcOffset = Math.round(Number(req.body.elrcOffset));
+        const parsedElrc = parseBoundedOffsetMs(req.body.elrcOffset);
+        if (parsedElrc === null) {
+          return res.status(400).json({ error: `elrcOffset must be a finite number between -${MAX_OFFSET_MS} and ${MAX_OFFSET_MS} milliseconds` });
+        }
+        newElrcOffset = parsedElrc;
         updateObj.elrcOffset = newElrcOffset;
       }
     }
@@ -821,10 +842,20 @@ const updateSongLyricOffset = async (req: any, res: any) => {
     if (user.role !== 'administrator') {
       const hostedSessions = await db.select({ id: sessions.id })
         .from(sessions)
-        .where(and(eq(sessions.hostId, user.id), eq(sessions.status, 'active')))
-        .limit(1);
+        .where(and(eq(sessions.hostId, user.id), eq(sessions.status, 'active')));
       if (hostedSessions.length === 0) {
         return res.status(403).json({ error: 'Only an active room host or administrator can update lyric offsets' });
+      }
+      const hostedSessionIds = hostedSessions.map((s) => s.id);
+      const isPlayingInHostedRoom = hostedSessionIds.some((sid) => getRoomState(sid)?.currentSongId === id);
+      if (!isPlayingInHostedRoom) {
+        const queuedMatch = await db.select({ id: queueItems.id })
+          .from(queueItems)
+          .where(and(inArray(queueItems.sessionId, hostedSessionIds), eq(queueItems.songId, id)))
+          .limit(1);
+        if (queuedMatch.length === 0) {
+          return res.status(403).json({ error: 'Host may only adjust lyric offsets for songs in their active room' });
+        }
       }
     }
 
@@ -873,6 +904,16 @@ const handleUploadOrUpdateLrc = async (req: AuthenticatedRequest, res: any) => {
 
     if (typeof lrcContent !== 'string') {
       lrcContent = String(lrcContent || '');
+    }
+
+    if (lrcContent.includes('\0')) {
+      return res.status(400).json({ error: 'Invalid characters in LRC payload' });
+    }
+    if (Buffer.byteLength(lrcContent, 'utf-8') > MAX_LRC_UPLOAD_BYTES) {
+      return res.status(400).json({ error: 'LRC payload exceeds maximum allowed size' });
+    }
+    if (lrcContent.trim().length === 0) {
+      return res.status(400).json({ error: 'LRC content cannot be empty' });
     }
 
     const isElrc = req.query.format === 'elrc';
@@ -1000,16 +1041,21 @@ router.delete('/:id', requireAdmin, async (req: AuthenticatedRequest, res) => {
     const targetSong = song[0];
     const filesToDelete: string[] = [];
 
-    if (targetSong.mainAudioPath && fs.existsSync(targetSong.mainAudioPath)) {
+    if (targetSong.mainAudioPath && await fs.promises.access(targetSong.mainAudioPath).then(() => true, () => false)) {
       filesToDelete.push(targetSong.mainAudioPath);
     }
-    if (targetSong.instrumentalAudioPath && fs.existsSync(targetSong.instrumentalAudioPath)) {
+    if (targetSong.instrumentalAudioPath && await fs.promises.access(targetSong.instrumentalAudioPath).then(() => true, () => false)) {
       filesToDelete.push(targetSong.instrumentalAudioPath);
     }
 
     const lrcRec = await db.select().from(lyrics).where(eq(lyrics.songId, id)).limit(1);
-    if (lrcRec.length > 0 && lrcRec[0].lrcPath && fs.existsSync(lrcRec[0].lrcPath)) {
-      filesToDelete.push(lrcRec[0].lrcPath);
+    if (lrcRec.length > 0) {
+      if (lrcRec[0].lrcPath && await fs.promises.access(lrcRec[0].lrcPath).then(() => true, () => false)) {
+        filesToDelete.push(lrcRec[0].lrcPath);
+      }
+      if (lrcRec[0].elrcPath && !filesToDelete.includes(lrcRec[0].elrcPath) && await fs.promises.access(lrcRec[0].elrcPath).then(() => true, () => false)) {
+        filesToDelete.push(lrcRec[0].elrcPath);
+      }
     }
 
     if (targetSong.mainAudioPath) {
@@ -1018,35 +1064,33 @@ router.delete('/:id', requireAdmin, async (req: AuthenticatedRequest, res) => {
       const baseName = path.basename(targetSong.mainAudioPath, audioExt);
       const cleanBase = baseName.replace(/\s*\((instrumental|karaoke|vocals|backing version|backing)\)\s*/gi, '').trim().toLowerCase();
 
-      if (fs.existsSync(dir)) {
-        try {
-          const entries = fs.readdirSync(dir, { withFileTypes: true });
-          for (const entry of entries) {
-            const lowerName = entry.name.toLowerCase();
-            if (entry.isFile() && (lowerName.endsWith('.elrc.lrc') || lowerName.endsWith('.lrc'))) {
-              const isElrc = lowerName.endsWith('.elrc.lrc');
-              const extLen = isElrc ? 9 : 4;
-              const lrcBase = entry.name.slice(0, -extLen);
-              const cleanLrcBase = lrcBase.replace(/\s*\((instrumental|karaoke|vocals|backing version|backing)\)\s*/gi, '').trim().toLowerCase();
-              if (cleanLrcBase === cleanBase || lrcBase.toLowerCase() === baseName.toLowerCase()) {
-                const fullLrcPath = path.join(dir, entry.name);
-                if (!filesToDelete.includes(fullLrcPath)) {
-                  filesToDelete.push(fullLrcPath);
-                }
+      try {
+        const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+        for (const entry of entries) {
+          const lowerName = entry.name.toLowerCase();
+          if (entry.isFile() && (lowerName.endsWith('.elrc.lrc') || lowerName.endsWith('.lrc'))) {
+            const isElrc = lowerName.endsWith('.elrc.lrc');
+            const extLen = isElrc ? 9 : 4;
+            const lrcBase = entry.name.slice(0, -extLen);
+            const cleanLrcBase = lrcBase.replace(/\s*\((instrumental|karaoke|vocals|backing version|backing)\)\s*/gi, '').trim().toLowerCase();
+            if (cleanLrcBase === cleanBase || lrcBase.toLowerCase() === baseName.toLowerCase()) {
+              const fullLrcPath = path.join(dir, entry.name);
+              if (!filesToDelete.includes(fullLrcPath)) {
+                filesToDelete.push(fullLrcPath);
               }
             }
           }
-        } catch (e) {}
-      }
+        }
+      } catch (e) {}
     }
 
     for (const filePath of filesToDelete) {
       try {
-        if (fs.existsSync(filePath)) {
-          fs.unlinkSync(filePath);
+        await fs.promises.unlink(filePath);
+      } catch (err: any) {
+        if (err?.code !== 'ENOENT') {
+          console.error(`Failed to delete file ${filePath}:`, err);
         }
-      } catch (err) {
-        console.error(`Failed to delete file ${filePath}:`, err);
       }
     }
 

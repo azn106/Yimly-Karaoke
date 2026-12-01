@@ -5,15 +5,16 @@ import { eq, sql, isNotNull, and, or, inArray, asc } from 'drizzle-orm';
 import { requireAuth } from '../middleware/auth.js';
 import { formatArtistDisplay } from '../lib/artist-utils.js';
 import { getSongArtistsMap } from './songs.js';
-import { findLocalArtistArtwork, refreshArtistLocalArtwork, resolveArtistDirectory } from '../lib/artist-image-refresher.js';
+import { findLocalArtistArtworkAsync, refreshArtistLocalArtwork, resolveArtistDirectory } from '../lib/artist-image-refresher.js';
+import { resolveDataDir } from '../lib/paths.js';
 import fs from 'fs';
 import path from 'path';
 
 const router = Router();
 router.use(requireAuth);
 
-function hasLocalPortrait(directory: string): boolean {
-  return findLocalArtistArtwork(directory) !== null;
+async function hasLocalPortraitAsync(directory: string): Promise<boolean> {
+  return (await findLocalArtistArtworkAsync(directory)) !== null;
 }
 
 function getArtistFolder(libraryPath: string, audioPath: string): string | null {
@@ -84,10 +85,18 @@ router.get('/', async (req, res) => {
           .map(album => album.artistId))
       : new Set<number>();
 
-    const page = allArtists.map(artist => ({
-      ...artist,
-      hasArtwork: [...(foldersByArtist.get(artist.id) || [])].some(hasLocalPortrait)
-        || artistIdsWithAlbumArt.has(artist.id),
+    const page = await Promise.all(allArtists.map(async artist => {
+      let hasLocal = false;
+      for (const folder of (foldersByArtist.get(artist.id) || [])) {
+        if (await hasLocalPortraitAsync(folder)) {
+          hasLocal = true;
+          break;
+        }
+      }
+      return {
+        ...artist,
+        hasArtwork: hasLocal || artistIdsWithAlbumArt.has(artist.id),
+      };
     }));
     res.json(paginated ? {
       artists: page,
@@ -197,7 +206,7 @@ router.get('/:id/artwork', async (req, res) => {
     let filePath: string | null = null;
     const dirInfo = await resolveArtistDirectory(artistId);
     if (dirInfo?.artistDir) {
-      const localArtwork = findLocalArtistArtwork(dirInfo.artistDir);
+      const localArtwork = await findLocalArtistArtworkAsync(dirInfo.artistDir);
       // Always prefer the dedicated artist.webp portrait. If it is absent,
       // prefer an album cover over older artist.jpg/png portrait files.
       if (localArtwork && path.extname(localArtwork).toLowerCase() === '.webp') {
@@ -214,23 +223,24 @@ router.get('/:id/artwork', async (req, res) => {
         .orderBy(asc(albums.title))
         .limit(10);
 
-      const dataDir = process.env.DATA_DIR
-        ? path.resolve(process.env.DATA_DIR)
-        : path.resolve(process.cwd(), 'data');
+      const dataDir = resolveDataDir();
       for (const album of albumWithArtwork) {
         if (!album.artworkPath) continue;
         const safeFilename = path.basename(album.artworkPath);
         const candidate = path.join(dataDir, 'artwork', safeFilename);
-        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-          filePath = candidate;
-          break;
-        }
+        try {
+          const stat = await fs.promises.stat(candidate);
+          if (stat.isFile()) {
+            filePath = candidate;
+            break;
+          }
+        } catch {}
       }
     }
 
     // If no album cover is available, preserve support for artist.jpg/jpeg/png/gif.
     if (!filePath && dirInfo?.artistDir) {
-      const localArtwork = findLocalArtistArtwork(dirInfo.artistDir);
+      const localArtwork = await findLocalArtistArtworkAsync(dirInfo.artistDir);
       if (localArtwork) filePath = localArtwork;
     }
 
@@ -267,7 +277,7 @@ router.get('/:id/artwork', async (req, res) => {
         if (!firstFolder) continue;
         const artistDirectory = path.resolve(libraryPath, firstFolder);
         if (artistDirectory.startsWith(libraryPath + path.sep)) {
-          const candidateArt = findLocalArtistArtwork(artistDirectory);
+          const candidateArt = await findLocalArtistArtworkAsync(artistDirectory);
           if (candidateArt) {
             filePath = candidateArt;
             break;

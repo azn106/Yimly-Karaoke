@@ -11,6 +11,7 @@ import { fetchLyrics, saveLrcSidecar, stripLrcTimestamps } from './lyrics.js';
 import { matchSpotifyTrackToYouTube } from './youtube-matcher.js';
 import { isPreviewMode, simulateDownload } from './preview-mode.js';
 import { validateAndCanonicalizeYouTubeUrl, isValidArtworkUrl } from './url-validator.js';
+import { resolveDataDir, resolveTmpDownloadsDir } from './paths.js';
 
 const execFilePromise = promisify(execFile);
 const execPromise = promisify(exec);
@@ -316,7 +317,7 @@ export class DownloadQueueManager {
   }
 
   private ensureTmpDir() {
-    const tmpDir = path.join(process.cwd(), 'data', 'tmp_downloads');
+    const tmpDir = resolveTmpDownloadsDir();
     if (!fs.existsSync(tmpDir)) {
       fs.mkdirSync(tmpDir, { recursive: true });
     }
@@ -572,9 +573,8 @@ export class DownloadQueueManager {
                     .limit(1);
 
                   if (otherUsing.length === 0) {
-                    const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.resolve(process.cwd(), 'data');
-                    const oldPath = path.join(dataDir, 'playlist_covers', path.basename(coverPathVal));
-                    if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
+                    const oldPath = path.join(resolveDataDir(), 'playlist_covers', path.basename(coverPathVal));
+                    await fs.promises.unlink(oldPath).catch(() => {});
                   }
                 } catch {}
               }
@@ -1202,12 +1202,7 @@ export class DownloadQueueManager {
             return;
           }
 
-          track.status = 'completed';
-          track.progress = 100;
-          track.outputPath = finalDestFile;
-          track.error = null;
-          job.completedCount = job.tracks.filter(t => t.status === 'completed').length;
-          await this.persistTrackUpdate(track);
+          await this.finalizeDownloadedTrack(job, track, finalDestFile);
           return;
         }
       }
@@ -1219,7 +1214,7 @@ export class DownloadQueueManager {
     const maxAttempts = 3;
     let lastError: any = null;
 
-    const tmpJobDir = path.join(process.cwd(), 'data', 'tmp_downloads', track.id);
+    const tmpJobDir = path.join(resolveTmpDownloadsDir(), track.id);
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if ((job.status as string) === 'cancelled') {
@@ -1509,25 +1504,18 @@ export class DownloadQueueManager {
           await fs.promises.rm(tmpJobDir, { recursive: true, force: true });
         } catch {}
 
-        // Mark as completed!
-        track.status = 'completed';
-        track.progress = 100;
-        track.outputPath = finalDestFile;
-        track.error = null;
-        job.completedCount = job.tracks.filter(t => t.status === 'completed').length;
-        await this.persistTrackUpdate(track);
+        // Complete downstream processing before marking track as completed
+        await this.finalizeDownloadedTrack(job, track, finalDestFile);
 
-        console.log(`[Downloader] Successfully downloaded: "${track.artist} - ${track.title}" -> ${finalDestFile}`);
-        return; // Success!
+        if ((track.status as string) === 'completed') {
+          console.log(`[Downloader] Successfully downloaded: "${track.artist} - ${track.title}" -> ${finalDestFile}`);
+        }
+        return; // Settled!
       } catch (err: any) {
         lastError = err;
         console.warn(`[Downloader] Attempt ${attempt + 1}/${maxAttempts} failed for "${track.title}":`, err?.message || err);
 
-        try {
-          if (fs.existsSync(tmpJobDir)) {
-            fs.rmSync(tmpJobDir, { recursive: true, force: true });
-          }
-        } catch {}
+        await fs.promises.rm(tmpJobDir, { recursive: true, force: true }).catch(() => {});
 
         if (attempt < maxAttempts - 1 && (job.status as string) !== 'cancelled') {
           // Exponential backoff
@@ -1545,7 +1533,122 @@ export class DownloadQueueManager {
     await this.persistTrackUpdate(track);
   }
 
+  private async finalizeDownloadedTrack(job: ActiveDownloadJob | undefined, track: ActiveTrackJob, finalDestFile: string) {
+    track.outputPath = finalDestFile;
+    track.error = null;
+
+    try {
+      const jobRec = await db.select().from(downloadJobs).where(eq(downloadJobs.id, track.jobId)).limit(1);
+      const libraryId = jobRec.length > 0 ? jobRec[0].libraryId : null;
+
+      if (libraryId) {
+        // Keep track in non-terminal 'tagging' state until Demucs + FFmpeg + indexing settle.
+        track.status = 'tagging';
+        track.progress = 85;
+        await db.update(downloadTrackJobs).set({
+          status: 'tagging',
+          progress: 85,
+          outputPath: finalDestFile,
+          error: null,
+          updatedAt: new Date(),
+        }).where(eq(downloadTrackJobs.id, track.id));
+
+        try {
+          const { processingQueue } = await import('./processing-queue.js');
+          await processingQueue.enqueue({
+            downloadTrackId: track.id,
+            originalAudioPath: finalDestFile,
+            libraryId,
+            title: track.title,
+            artist: track.artist,
+            artists: getCreditedArtists(track.artist, track.artists),
+            album: track.album || undefined,
+            duration: track.duration || undefined,
+            trackNumber: track.trackNumber || undefined,
+            discNumber: track.discNumber || undefined,
+            releaseYear: track.releaseYear || undefined,
+            artworkUrl: track.artworkUrl || undefined,
+          });
+        } catch (err: any) {
+          console.error('[Downloader] Song processing failed:', err);
+          track.status = 'failed';
+          track.progress = 0;
+          track.error = sanitizeErrorMessage(`Audio processing failed: ${err?.message || err}`);
+          if (job) {
+            job.failedCount = job.tracks.filter(t => t.status === 'failed').length;
+          }
+          await db.update(downloadTrackJobs).set({
+            status: 'failed',
+            progress: 0,
+            error: track.error,
+            outputPath: finalDestFile,
+            updatedAt: new Date(),
+          }).where(eq(downloadTrackJobs.id, track.id));
+          await db.update(queueItems).set({ downloadStatus: 'failed' })
+            .where(eq(queueItems.downloadTrackId, track.id));
+          const failedQueues = await db.select().from(queueItems)
+            .where(eq(queueItems.downloadTrackId, track.id));
+          const sessionIds = Array.from(new Set(failedQueues.map(q => q.sessionId)));
+          const { notifyQueueUpdate } = await import('../ws/index.js');
+          for (const sessionId of sessionIds) notifyQueueUpdate(sessionId);
+          return;
+        }
+
+        // Cancellation can arrive while the serialized Demucs/FFmpeg/indexing
+        // pipeline is running. Do not overwrite the cancelled job's failed-track
+        // state with completed when that in-flight pipeline eventually settles.
+        if (this.memoryJobs.get(track.jobId)?.status === 'cancelled') {
+          track.status = 'failed';
+          track.progress = 0;
+          track.error = 'Job cancelled by user';
+          if (job) {
+            job.failedCount = job.tracks.filter(t => t.status === 'failed').length;
+          }
+          await db.update(downloadTrackJobs).set({
+            status: 'failed',
+            progress: 0,
+            error: 'Job cancelled by user',
+            updatedAt: new Date(),
+          }).where(eq(downloadTrackJobs.id, track.id));
+          await db.update(queueItems).set({ downloadStatus: 'failed' })
+            .where(eq(queueItems.downloadTrackId, track.id));
+          const cancelledQueues = await db.select().from(queueItems)
+            .where(eq(queueItems.downloadTrackId, track.id));
+          const sessionIds = Array.from(new Set(cancelledQueues.map(q => q.sessionId)));
+          const { notifyQueueUpdate } = await import('../ws/index.js');
+          for (const sessionId of sessionIds) notifyQueueUpdate(sessionId);
+          return;
+        }
+      }
+
+      track.status = 'completed';
+      track.progress = 100;
+      track.error = null;
+      if (job) {
+        job.completedCount = job.tracks.filter(t => t.status === 'completed').length;
+      }
+      await db.update(downloadTrackJobs).set({
+        status: 'completed',
+        progress: 100,
+        error: null,
+        outputPath: finalDestFile,
+        updatedAt: new Date(),
+      }).where(eq(downloadTrackJobs.id, track.id));
+
+      if (libraryId) {
+        await this.linkTrackToPlaylistIfNeeded(track.jobId, track);
+      }
+    } catch (e) {
+      console.error('[Downloader] Failed to finalize track:', e);
+    }
+  }
+
   private async persistTrackUpdate(track: ActiveTrackJob) {
+    if (track.status === 'completed' && track.outputPath) {
+      await this.finalizeDownloadedTrack(this.memoryJobs.get(track.jobId), track, track.outputPath);
+      return;
+    }
+
     try {
       await db.update(downloadTrackJobs).set({
         status: track.status,
@@ -1556,89 +1659,7 @@ export class DownloadQueueManager {
         updatedAt: new Date(),
       }).where(eq(downloadTrackJobs.id, track.id));
 
-      if (track.status === 'completed' && track.outputPath) {
-        // Trigger standalone song processing pipeline (Demucs GPU + FFmpeg instrumental + Cloud lyrics + Library indexing)
-        try {
-          const jobRec = await db.select().from(downloadJobs).where(eq(downloadJobs.id, track.jobId)).limit(1);
-          if (jobRec.length > 0 && jobRec[0].libraryId) {
-            const libraryId = jobRec[0].libraryId;
-            const { processingQueue } = await import('./processing-queue.js');
-
-            // Persist a recoverable in-progress marker before downstream processing.
-            // Startup recovery resets this transient status to queued if the server crashes.
-            await db.update(downloadTrackJobs).set({
-              status: 'tagging',
-              updatedAt: new Date(),
-            }).where(eq(downloadTrackJobs.id, track.id));
-
-            await processingQueue.enqueue({
-              downloadTrackId: track.id,
-              originalAudioPath: track.outputPath,
-              libraryId,
-              title: track.title,
-              artist: track.artist,
-              artists: getCreditedArtists(track.artist, track.artists),
-              album: track.album || undefined,
-              duration: track.duration || undefined,
-              trackNumber: track.trackNumber || undefined,
-              discNumber: track.discNumber || undefined,
-              releaseYear: track.releaseYear || undefined,
-              artworkUrl: track.artworkUrl || undefined,
-            });
-
-            // Cancellation can arrive while the serialized Demucs/FFmpeg/indexing
-            // pipeline is running. Do not overwrite the cancelled job's failed-track
-            // state with completed when that in-flight pipeline eventually settles.
-            if (this.memoryJobs.get(track.jobId)?.status === 'cancelled') {
-              track.status = 'failed';
-              track.progress = 0;
-              track.error = 'Job cancelled by user';
-              await db.update(downloadTrackJobs).set({
-                status: 'failed',
-                progress: 0,
-                error: 'Job cancelled by user',
-                updatedAt: new Date(),
-              }).where(eq(downloadTrackJobs.id, track.id));
-              await db.update(queueItems).set({ downloadStatus: 'failed' })
-                .where(eq(queueItems.downloadTrackId, track.id));
-              const cancelledQueues = await db.select().from(queueItems)
-                .where(eq(queueItems.downloadTrackId, track.id));
-              const sessionIds = Array.from(new Set(cancelledQueues.map(q => q.sessionId)));
-              const { notifyQueueUpdate } = await import('../ws/index.js');
-              for (const sessionId of sessionIds) notifyQueueUpdate(sessionId);
-              return;
-            }
-
-            await db.update(downloadTrackJobs).set({
-              status: 'completed',
-              progress: 100,
-              error: null,
-              updatedAt: new Date(),
-            }).where(eq(downloadTrackJobs.id, track.id));
-
-            await this.linkTrackToPlaylistIfNeeded(track.jobId, track);
-          }
-        } catch (err: any) {
-          console.error('[Downloader] Song processing failed:', err);
-          track.status = 'failed';
-          track.progress = 0;
-          track.error = sanitizeErrorMessage(`Audio processing failed: ${err?.message || err}`);
-          const failedAt = new Date();
-          await db.update(downloadTrackJobs).set({
-            status: 'failed',
-            progress: 0,
-            error: track.error,
-            updatedAt: failedAt,
-          }).where(eq(downloadTrackJobs.id, track.id));
-          await db.update(queueItems).set({ downloadStatus: 'failed' })
-            .where(eq(queueItems.downloadTrackId, track.id));
-          const failedQueues = await db.select().from(queueItems)
-            .where(eq(queueItems.downloadTrackId, track.id));
-          const sessionIds = Array.from(new Set(failedQueues.map(q => q.sessionId)));
-          const { notifyQueueUpdate } = await import('../ws/index.js');
-          for (const sessionId of sessionIds) notifyQueueUpdate(sessionId);
-        }
-      } else if (track.status === 'failed') {
+      if (track.status === 'failed') {
         try {
           // Update matching queue items to failed
           await db.update(queueItems).set({
@@ -1671,12 +1692,9 @@ export class DownloadQueueManager {
         const buffer = Buffer.from(await res.arrayBuffer());
         const ext = coverUrl.includes('.png') ? '.png' : '.jpg';
         const filename = `playlist_${Date.now()}_${Math.random().toString(36).substring(2, 6)}${ext}`;
-        const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.resolve(process.cwd(), 'data');
-        const playlistCoversDir = path.join(dataDir, 'playlist_covers');
-        if (!fs.existsSync(playlistCoversDir)) {
-          fs.mkdirSync(playlistCoversDir, { recursive: true });
-        }
-        fs.writeFileSync(path.join(playlistCoversDir, filename), buffer);
+        const playlistCoversDir = path.join(resolveDataDir(), 'playlist_covers');
+        await fs.promises.mkdir(playlistCoversDir, { recursive: true });
+        await fs.promises.writeFile(path.join(playlistCoversDir, filename), buffer);
         return filename;
       }
     } catch (err) {

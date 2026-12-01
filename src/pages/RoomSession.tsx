@@ -24,8 +24,14 @@ import {
   FileText, ArrowLeft, Plus, Check, AlertCircle, 
   User, Library as LibraryIcon, Search, X, RefreshCw,
   Maximize2, Minimize2, Info, LogOut, QrCode, Clock, Volume2, Disc3,
-  ChevronLeft, ChevronRight
+  ChevronLeft, ChevronRight, Crosshair
 } from 'lucide-react';
+import {
+  calculateCalibratedOffsetMs,
+  clampLyricOffsetMs,
+  formatCalibrationTimestamp,
+  getCalibrationTargetTimeSec,
+} from '../utils/lyricsCalibration';
 import { filterSongs, SearchableSong } from '../lib/search-utils';
 import {
   selectCurrentPlayingSong,
@@ -208,6 +214,8 @@ export default function RoomSession() {
   };
   const [qrCodeDataUrl, setQrCodeDataUrl] = useState<string>('');
   const [isHeaderExpanded, setIsHeaderExpanded] = useState(false);
+  const [isCalibratingOffset, setIsCalibratingOffset] = useState(false);
+  const calibrationActiveLineRef = useRef<HTMLDivElement>(null);
   const [showQrPopover, setShowQrPopover] = useState(true);
   const [isRestartingSession, setIsRestartingSession] = useState(false);
   const [artworkFailed, setArtworkFailed] = useState(false);
@@ -614,6 +622,13 @@ export default function RoomSession() {
 
       // 1. Handle TV Remote Back / Escape Key
       if (isBack) {
+        if (isCalibratingOffset) {
+          e.preventDefault();
+          setIsCalibratingOffset(false);
+          const adjustBtn = document.querySelector<HTMLElement>('[data-tv-id="offset-adjust-button"]');
+          safeFocus(adjustBtn || lastFocusedElementRef.current);
+          return;
+        }
         if (showEndSessionModal) {
           e.preventDefault();
           setShowEndSessionModal(false);
@@ -1321,8 +1336,9 @@ export default function RoomSession() {
     }
     lastSongIdRef.current = currentSong?.songId ?? null;
 
-    // Reset lyrics and clear previous audio error upon song switch
+    // Reset lyrics, calibration mode, and previous audio error upon song switch
     setLyrics([]);
+    setIsCalibratingOffset(false);
     setAudioError(null);
     setArtworkFailed(false);
 
@@ -1827,12 +1843,19 @@ export default function RoomSession() {
     }
   };
 
-  const handleOffsetChange = (delta: number) => {
+  useEffect(() => {
+    if (!isCalibratingOffset) return;
+    const raf = requestAnimationFrame(() => {
+      calibrationActiveLineRef.current?.scrollIntoView({ block: 'center', behavior: 'auto' });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [isCalibratingOffset]);
+
+  const applyLyricOffset = (targetOffsetMs: number) => {
     if (!isHost) return;
     const currentSongId = currentSong?.songId;
     const currentFormat = lyricsFormat;
-    const currentVal = currentFormat === 'elrc' ? elrcOffset : lrcOffset;
-    const newOffset = currentVal + delta;
+    const newOffset = clampLyricOffsetMs(targetOffsetMs);
 
     if (currentFormat === 'elrc') {
       setElrcOffset(newOffset);
@@ -1840,16 +1863,19 @@ export default function RoomSession() {
       setLrcOffset(newOffset);
     }
 
+    const nextLrcOffset = currentFormat === 'lrc' ? newOffset : lrcOffset;
+    const nextElrcOffset = currentFormat === 'elrc' ? newOffset : elrcOffset;
+
     if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ 
-        type: 'OFFSET_CHANGED', 
-        payload: { 
+      ws.send(JSON.stringify({
+        type: 'OFFSET_CHANGED',
+        payload: {
           offset: newOffset,
           format: currentFormat,
-          lrcOffset: currentFormat === 'lrc' ? newOffset : lrcOffset,
-          elrcOffset: currentFormat === 'elrc' ? newOffset : elrcOffset,
-          songId: currentSongId 
-        } 
+          lrcOffset: nextLrcOffset,
+          elrcOffset: nextElrcOffset,
+          songId: currentSongId,
+        },
       }));
     }
     if (currentSongId) {
@@ -1859,49 +1885,29 @@ export default function RoomSession() {
         body: JSON.stringify({
           offset: newOffset,
           format: currentFormat,
-          lrcOffset: currentFormat === 'lrc' ? newOffset : lrcOffset,
-          elrcOffset: currentFormat === 'elrc' ? newOffset : elrcOffset
+          lrcOffset: nextLrcOffset,
+          elrcOffset: nextElrcOffset,
         }),
       }).catch(err => console.warn('[OFFSET] Failed to save song lyric offset:', err));
     }
   };
 
-  const handleSyncReset = () => {
+  const handleOffsetChange = (delta: number) => {
     if (!isHost) return;
-    const currentSongId = currentSong?.songId;
-    const currentFormat = lyricsFormat;
-    const newOffset = 0;
+    const currentVal = lyricsFormat === 'elrc' ? elrcOffset : lrcOffset;
+    applyLyricOffset(currentVal + delta);
+  };
 
-    if (currentFormat === 'elrc') {
-      setElrcOffset(newOffset);
-    } else {
-      setLrcOffset(newOffset);
-    }
+  const handleSyncReset = () => {
+    applyLyricOffset(0);
+  };
 
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ 
-        type: 'OFFSET_CHANGED', 
-        payload: { 
-          offset: newOffset,
-          format: currentFormat,
-          lrcOffset: currentFormat === 'lrc' ? newOffset : lrcOffset,
-          elrcOffset: currentFormat === 'elrc' ? newOffset : elrcOffset,
-          songId: currentSongId 
-        } 
-      }));
-    }
-    if (currentSongId) {
-      fetch(`/api/songs/${currentSongId}/lyrics/offset`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          offset: newOffset,
-          format: currentFormat,
-          lrcOffset: currentFormat === 'lrc' ? newOffset : lrcOffset,
-          elrcOffset: currentFormat === 'elrc' ? newOffset : elrcOffset
-        }),
-      }).catch(err => console.warn('[OFFSET] Failed to save song lyric offset reset:', err));
-    }
+  const handleTapCalibrate = (targetTimestampSec: number) => {
+    if (!isHost) return;
+    const actualAudioPosSec = audioRef.current ? audioRef.current.currentTime : currentTime;
+    const calibratedOffsetMs = calculateCalibratedOffsetMs(targetTimestampSec, actualAudioPosSec);
+    applyLyricOffset(calibratedOffsetMs);
+    setIsCalibratingOffset(false);
   };
 
   const handleSongEnded = async () => {
@@ -2353,6 +2359,7 @@ export default function RoomSession() {
       if (glowBottom) glowBottom.style.transform = 'translate3d(0,0,0) scale(1)';
       return;
     }
+    let removeVisibilityListener: (() => void) | null = null;
     try {
       let context = artworkAudioContextRef.current;
       if (!context) {
@@ -2375,6 +2382,10 @@ export default function RoomSession() {
       if (!analyser) return;
       const frequencyData = new Uint8Array(analyser.frequencyBinCount);
       const animateArtwork = () => {
+        if (typeof document !== 'undefined' && document.hidden) {
+          rafId = 0;
+          return;
+        }
         if (!audio.paused && artworkImageRef.current) {
           analyser.getByteFrequencyData(frequencyData);
           let total = 0;
@@ -2384,8 +2395,7 @@ export default function RoomSession() {
           const energy = Math.min(1, (total / binsToRead / 255) * 2.2);
           smoothedEnergy += (energy - smoothedEnergy) * (energy > smoothedEnergy ? 0.22 : 0.08);
           const scale = 1 + smoothedEnergy * 0.035;
-                    const motion = (now: number) => (now - startedAt) / 1000;
-          const elapsed = motion(performance.now());
+          const elapsed = (performance.now() - startedAt) / 1000;
           const driftX = 50 + Math.sin(elapsed * 0.16) * 28 + smoothedEnergy * 12;
           const driftY = 50 + Math.cos(elapsed * 0.13) * 26 - smoothedEnergy * 10;
           artworkImageRef.current.style.transform = `scale(${scale.toFixed(3)})`;
@@ -2419,19 +2429,44 @@ export default function RoomSession() {
           }
         }
       };
-      rafId = requestAnimationFrame(animateArtwork);
+
+      const onVisibilityArtwork = () => {
+        if (typeof document === 'undefined') return;
+        if (document.hidden) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        } else if (!audio.paused && !rafId) {
+          rafId = requestAnimationFrame(animateArtwork);
+        }
+      };
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', onVisibilityArtwork);
+        removeVisibilityListener = () => document.removeEventListener('visibilitychange', onVisibilityArtwork);
+        if (!document.hidden) {
+          rafId = requestAnimationFrame(animateArtwork);
+        }
+      } else {
+        rafId = requestAnimationFrame(animateArtwork);
+      }
     } catch (error) {
       console.warn('[Artwork] Audio-reactive background unavailable:', error);
     }
 
-    return () => cancelAnimationFrame(rafId);
+    return () => {
+      cancelAnimationFrame(rafId);
+      removeVisibilityListener?.();
+    };
   }, [karaokeAudioActuallyPlaying, currentSong?.songId]);
 
   // High-frequency smooth animation loop for lyric sweep and position
   useEffect(() => {
     if (!playing) return;
-    let rafId: number;
+    let rafId = 0;
     const updateLoop = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        rafId = 0;
+        return;
+      }
       if (audioRef.current && !audioRef.current.paused) {
         setCurrentTime(audioRef.current.currentTime);
       } else if (!isHost) {
@@ -2442,9 +2477,28 @@ export default function RoomSession() {
       }
       rafId = requestAnimationFrame(updateLoop);
     };
-    rafId = requestAnimationFrame(updateLoop);
+    const onVisibilityLyrics = () => {
+      if (typeof document === 'undefined') return;
+      if (document.hidden) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      } else if (!rafId) {
+        rafId = requestAnimationFrame(updateLoop);
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityLyrics);
+      if (!document.hidden) {
+        rafId = requestAnimationFrame(updateLoop);
+      }
+    } else {
+      rafId = requestAnimationFrame(updateLoop);
+    }
     return () => {
       cancelAnimationFrame(rafId);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityLyrics);
+      }
     };
   }, [isHost, playing]);
 
@@ -2805,12 +2859,28 @@ export default function RoomSession() {
           </button>
 
           {isHeaderExpanded && (
-            <div className="flex items-center gap-2 sm:gap-3 animate-fadeIn">
-              <div className="hidden sm:flex items-center gap-1 bg-[#08090E]/80 backdrop-blur-md px-2 py-1 rounded-xl border border-white/10 text-xs">
+            <div className="flex items-center gap-1.5 sm:gap-3 animate-fadeIn">
+              <div className="flex items-center gap-1 bg-[#08090E]/80 backdrop-blur-md px-1.5 sm:px-2 py-1 rounded-xl border border-white/10 text-xs">
                 <span className="text-zinc-500 text-[11px] font-medium hidden md:inline pl-1">{lyricsFormat.toUpperCase()} Offset</span>
                 <button data-tv-id="offset-minus-button" onClick={() => handleOffsetChange(-250)} className="px-1.5 py-0.5 bg-[#181926] hover:bg-[#222436] text-zinc-300 hover:text-white rounded text-[10px] font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-[#F472B6]" title="-250ms">-250ms</button>
                 <button data-tv-id="offset-sync-button" onClick={handleSyncReset} className="px-1.5 py-0.5 font-mono text-[#F472B6] hover:text-[#ff7ab8] font-bold text-[11px] rounded hover:bg-white/5 transition-colors focus:outline-none focus:ring-2 focus:ring-[#F472B6]" title={`Reset ${lyricsFormat.toUpperCase()} offset to 0ms`}>{activeOffset > 0 ? `+${activeOffset}` : activeOffset}ms</button>
                 <button data-tv-id="offset-plus-button" onClick={() => handleOffsetChange(250)} className="px-1.5 py-0.5 bg-[#181926] hover:bg-[#222436] text-zinc-300 hover:text-white rounded text-[10px] font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-[#F472B6]" title="+250ms">+250ms</button>
+                <button
+                  type="button"
+                  data-tv-id="offset-adjust-button"
+                  disabled={!currentSong || lyrics.length === 0}
+                  onClick={() => setIsCalibratingOffset(prev => !prev)}
+                  aria-pressed={isCalibratingOffset}
+                  className={`ml-0.5 px-2 py-0.5 rounded text-[10px] font-bold flex items-center gap-1 transition-colors focus:outline-none focus:ring-2 focus:ring-[#F472B6] disabled:opacity-40 disabled:cursor-not-allowed ${
+                    isCalibratingOffset
+                      ? 'bg-[#F472B6] text-white'
+                      : 'bg-[#181926] hover:bg-[#F472B6]/20 text-zinc-200 hover:text-white border border-white/10'
+                  }`}
+                  title={`Tap-to-calibrate ${lyricsFormat.toUpperCase()} lyric offset`}
+                >
+                  <Crosshair className="w-3 h-3" />
+                  <span>Adjust</span>
+                </button>
               </div>
               <button data-tv-id="fullscreen-toggle-button" onClick={toggleFullscreen}
                 className="p-2 bg-white/5 hover:bg-white/15 hover:text-[#F472B6] text-zinc-300 rounded-xl transition-colors border border-white/10 hover:border-white/25 backdrop-blur-md focus:outline-none focus:ring-4 focus:ring-[#F472B6]"
@@ -3227,23 +3297,119 @@ export default function RoomSession() {
             </div>
           </div>
 
-          {/* Centered Auto-Responsive Lyrics Stage */}
+          {/* Centered Auto-Responsive Lyrics Stage or Tap-to-Calibrate View */}
           <div className="w-full flex-1 flex flex-col justify-center items-center px-2 sm:px-6 z-10 overflow-hidden min-h-0 py-2">
             {currentSong ? (
               lyrics.length > 0 ? (
-                <AutoResponsiveLyrics
-                  lyrics={lyrics}
-                  focusIndex={focusIndex}
-                  lyricsSettings={lyricsSettings}
-                  isHighlighted={isHighlighted}
-                  sectionsCount={sectionsCount}
-                  applyTextCase={applyTextCase}
-                  getFontFamilyStyle={getFontFamilyStyle}
-                  getAlignmentClass={getAlignmentClass}
-                  currentTime={currentTime}
-                  lyricOffset={activeOffset}
-                  lyricsFormat={lyricsFormat}
-                />
+                isCalibratingOffset && isHost ? (
+                  <div
+                    data-testid="lyrics-calibration-panel"
+                    className="w-full max-w-4xl flex-1 min-h-0 flex flex-col bg-[#0C0D15]/88 border border-white/15 rounded-2xl shadow-2xl backdrop-blur-xl overflow-hidden"
+                  >
+                    <div className="px-4 py-3 border-b border-white/10 bg-[#12131D]/90 flex flex-wrap items-center justify-between gap-2 shrink-0">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="p-1.5 rounded-lg bg-[#F472B6]/15 border border-[#F472B6]/30 text-[#F472B6] shrink-0">
+                          <Crosshair className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <h3 className="text-sm font-bold text-white truncate">Tap-to-Calibrate Sync</h3>
+                            <span className="px-1.5 py-0.5 rounded bg-white/10 text-[10px] font-mono font-bold text-cyan-300">
+                              {lyricsFormat.toUpperCase()}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-zinc-400 truncate">
+                            {lyricsFormat === 'elrc'
+                              ? 'Scroll to an upcoming word and tap it right as it is sung.'
+                              : 'Scroll to an upcoming lyric line and tap it right as it is sung.'}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="text-[11px] font-mono text-zinc-300 bg-black/30 px-2 py-1 rounded-lg border border-white/10">
+                          {formatTime(currentTime)} • {activeOffset > 0 ? `+${activeOffset}` : activeOffset}ms
+                        </span>
+                        <button
+                          type="button"
+                          data-tv-id="calibration-cancel-button"
+                          onClick={() => setIsCalibratingOffset(false)}
+                          className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold text-white transition-colors focus:outline-none focus:ring-2 focus:ring-[#F472B6]"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-3 sm:p-4 space-y-2">
+                      {lyrics.map((line, lineIdx) => {
+                        const isNearCurrent = lineIdx === activeLyricIndex;
+                        const activeTextCase = lyricsSettings.highlighted.textCase || lyricsSettings.unhighlighted.textCase;
+                        const hasWords = lyricsFormat === 'elrc' && Array.isArray(line.words) && line.words.length > 0;
+
+                        return (
+                          <div
+                            key={`cal-line-${lineIdx}-${line.time}`}
+                            ref={isNearCurrent ? calibrationActiveLineRef : undefined}
+                            data-calibration-active={isNearCurrent ? 'true' : undefined}
+                            className={`rounded-xl border transition-colors ${
+                              isNearCurrent
+                                ? 'bg-[#F472B6]/12 border-[#F472B6]/45'
+                                : 'bg-white/[0.03] border-white/10'
+                            }`}
+                          >
+                            {hasWords ? (
+                              <div className="p-2.5 sm:p-3 flex items-start gap-3">
+                                <span className="text-[11px] font-mono text-zinc-400 shrink-0 pt-1.5 select-none">
+                                  {formatCalibrationTimestamp(getCalibrationTargetTimeSec(line, 0))}
+                                </span>
+                                <div className="flex flex-wrap items-center gap-1.5 flex-1 min-w-0">
+                                  {line.words!.map((word, wordIdx) => (
+                                    <button
+                                      key={`cal-word-${lineIdx}-${wordIdx}`}
+                                      type="button"
+                                      onClick={() => handleTapCalibrate(getCalibrationTargetTimeSec(line, wordIdx))}
+                                      className="px-2.5 py-1.5 rounded-lg bg-[#181A28] hover:bg-[#F472B6] active:scale-95 text-sm sm:text-base font-semibold text-white border border-white/10 hover:border-[#F472B6] transition-all cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#F472B6]"
+                                      title={`Tap when "${word.text}" is sung (${formatCalibrationTimestamp(word.start)})`}
+                                    >
+                                      {applyTextCase(word.text, activeTextCase)}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handleTapCalibrate(getCalibrationTargetTimeSec(line))}
+                                className="w-full text-left px-3 py-2.5 sm:px-4 sm:py-3 rounded-xl hover:bg-[#F472B6]/20 active:bg-[#F472B6]/30 flex items-center gap-3 transition-colors cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#F472B6]"
+                              >
+                                <span className="text-[11px] font-mono text-zinc-400 shrink-0">
+                                  {formatCalibrationTimestamp(line.time)}
+                                </span>
+                                <span className="text-sm sm:text-base font-semibold text-white">
+                                  {applyTextCase(line.text || '♪ ♪ ♪', activeTextCase)}
+                                </span>
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : (
+                  <AutoResponsiveLyrics
+                    lyrics={lyrics}
+                    focusIndex={focusIndex}
+                    lyricsSettings={lyricsSettings}
+                    isHighlighted={isHighlighted}
+                    sectionsCount={sectionsCount}
+                    applyTextCase={applyTextCase}
+                    getFontFamilyStyle={getFontFamilyStyle}
+                    getAlignmentClass={getAlignmentClass}
+                    currentTime={currentTime}
+                    lyricOffset={activeOffset}
+                    lyricsFormat={lyricsFormat}
+                  />
+                )
               ) : (
                 /* Fallback when no synced LRC is available */
                 <div className="text-center z-10 py-8 px-6 flex flex-col items-center max-w-2xl mx-auto">

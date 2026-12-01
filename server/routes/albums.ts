@@ -5,6 +5,7 @@ import { eq, sql, isNotNull, and, inArray, asc } from 'drizzle-orm';
 import { requireAuth } from '../middleware/auth.js';
 import { formatArtistDisplay } from '../lib/artist-utils.js';
 import { getSongArtistsMap } from './songs.js';
+import { resolveDataDir } from '../lib/paths.js';
 import fs from 'fs';
 import path from 'path';
 
@@ -139,11 +140,12 @@ router.get('/:id/artwork', async (req, res) => {
       return res.status(404).json({ error: 'No embedded artwork found for this album' });
     }
 
-    const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.resolve(process.cwd(), 'data');
+    const dataDir = resolveDataDir();
     const safeFilename = path.basename(artworkFilename);
     const filePath = path.join(dataDir, 'artwork', safeFilename);
 
-    if (!fs.existsSync(filePath)) {
+    const exists = await fs.promises.access(filePath).then(() => true, () => false);
+    if (!exists) {
       return res.status(404).json({ error: 'Cached artwork file not found on disk' });
     }
 

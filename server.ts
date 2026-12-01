@@ -11,6 +11,8 @@ import { fileURLToPath } from 'url';
 import { setupWebSockets } from './server/ws/index.js';
 import { requireAuth } from './server/middleware/auth.js';
 import { isPreviewMode } from './server/lib/preview-mode.js';
+import { getJwtSecret } from './server/lib/auth-config.js';
+import { resolveDataDir } from './server/lib/paths.js';
 
 if (isPreviewMode) {
   console.warn('⚠️  Yimly Karaoke is running in PREVIEW MODE. Features are simulated and data is isolated.');
@@ -21,6 +23,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+app.set('trust proxy', 1);
 const httpServer = createServer(app);
 const wss = new WebSocketServer({ server: httpServer, path: '/ws/karaoke' });
 setupWebSockets(wss);
@@ -33,10 +36,11 @@ if (isPreviewMode && isProd) {
   process.exit(1);
 }
 
-// Production configuration and secrets verification
-const JWT_SECRET = process.env.JWT_SECRET;
-if (isProd && (!JWT_SECRET || JWT_SECRET === 'fallback_secret_for_dev' || JWT_SECRET === 'change_this_to_a_long_random_secret_in_production' || JWT_SECRET === 'yimly_production_secure_secret_change_me')) {
-  console.error('🚨 CRITICAL CONFIGURATION ERROR: A secure JWT_SECRET environment variable must be specified in production mode.');
+// Production and startup configuration secrets verification
+try {
+  getJwtSecret();
+} catch (jwtErr: any) {
+  console.error(`🚨 CRITICAL CONFIGURATION ERROR: ${jwtErr?.message || 'JWT_SECRET must be set.'}`);
   process.exit(1);
 }
 
@@ -137,7 +141,7 @@ app.get('/health', async (req, res) => {
   }
 
   // 2. Verify required storage write access
-  const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.resolve(process.cwd(), 'data');
+  const dataDir = resolveDataDir();
   try {
     fs.accessSync(dataDir, fs.constants.R_OK | fs.constants.W_OK);
   } catch (storageErr: any) {
@@ -204,7 +208,7 @@ app.use('/api/search', searchRoutes);
 
 // Direct artwork serving route
 app.get('/api/artwork/:filename', (req, res) => {
-  const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.resolve(process.cwd(), 'data');
+  const dataDir = resolveDataDir();
   const safeFilename = path.basename(req.params.filename);
   const filePath = path.join(dataDir, 'artwork', safeFilename);
 

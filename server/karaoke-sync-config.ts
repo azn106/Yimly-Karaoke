@@ -1,4 +1,5 @@
 import path from 'path';
+import { resolveModelsDir } from './lib/paths.js';
 
 export function getAppPythonPath(): string {
   if (process.env.PYTHON_BIN) {
@@ -15,7 +16,7 @@ export function getModelsDir(): string {
   if (process.env.TORCH_HOME) {
     return process.env.TORCH_HOME;
   }
-  return path.join(process.cwd(), 'data', 'models');
+  return resolveModelsDir();
 }
 
 export function sanitizeLeadInMs(val: any): number {
@@ -59,7 +60,7 @@ export function getSettings() {
     pythonPath: getAppPythonPath(),
     splitScriptPath: getSplitScriptPath(),
     modelsDir: getModelsDir(),
-    ffmpegPath: 'ffmpeg',
+    ffmpegPath: process.env.FFMPEG_PATH || 'ffmpeg',
     demucs: {
       model: 'htdemucs',
       stems: 'vocals',

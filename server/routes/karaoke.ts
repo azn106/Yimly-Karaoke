@@ -1152,6 +1152,8 @@ router.get('/sessions/:sessionId/state', async (req, res) => {
         variant: liveState.variant,
         lyricsFormat: liveState.lyricsFormat || 'elrc',
         lyricOffset: liveState.lyricOffset,
+        lrcOffset: liveState.lrcOffset,
+        elrcOffset: liveState.elrcOffset,
         lyricSettings: liveState.lyricSettings
       } : null
     });
@@ -1584,11 +1586,21 @@ router.post('/sessions/:sessionId/queue/reorder', async (req: AuthenticatedReque
       return res.status(403).json({ error: 'Forbidden. Only the room host can reorder the queue.' });
     }
 
+    const numericIds = itemIds.map((id) => Number(id));
+    if (numericIds.some((id) => !Number.isInteger(id) || id <= 0) || new Set(numericIds).size !== numericIds.length) {
+      return res.status(400).json({ error: 'itemIds must contain unique positive integer IDs' });
+    }
+
     return await withSessionLock(sessionId, async () => {
-      for (let idx = 0; idx < itemIds.length; idx++) {
-        await db.update(queueItems)
+      const updates = numericIds.map((id, idx) =>
+        db.update(queueItems)
           .set({ position: idx + 1 })
-          .where(and(eq(queueItems.id, Number(itemIds[idx])), eq(queueItems.sessionId, sessionId)));
+          .where(and(eq(queueItems.id, id), eq(queueItems.sessionId, sessionId)))
+      );
+      if (updates.length === 1) {
+        await updates[0];
+      } else if (updates.length > 1) {
+        await db.batch(updates as [any, ...any[]]);
       }
       notifyQueueUpdate(sessionId);
       res.json({ success: true });

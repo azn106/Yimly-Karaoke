@@ -6,8 +6,26 @@ import { requireAuth, requireAdmin } from '../middleware/auth.js';
 import { scanLibrary, SUPPORTED_AUDIO_EXTS } from '../lib/scanner.js';
 import { cleanupOrphanedRecords } from '../lib/artist-utils.js';
 import { libraryWatcher } from '../lib/watcher.js';
+import { resolveDataDir } from '../lib/paths.js';
 import fs from 'fs';
 import path from 'path';
+
+const BLOCKED_EXACT_PATHS = new Set([
+  '/',
+  '/bin',
+  '/boot',
+  '/dev',
+  '/etc',
+  '/proc',
+  '/root',
+  '/run',
+  '/sbin',
+  '/sys',
+  '/usr',
+  '/var',
+]);
+
+const BLOCKED_PREFIXES = ['/bin/', '/boot/', '/dev/', '/etc/', '/proc/', '/root/', '/run/', '/sbin/', '/sys/', '/var/'];
 
 async function containsSupportedAudio(rootPath: string): Promise<boolean> {
   const pending = [rootPath];
@@ -55,18 +73,52 @@ router.get('/', async (req, res) => {
 
 router.post('/', requireAdmin, async (req, res) => {
   try {
-    const { name, path: libPath } = req.body;
-    if (!name || !libPath) {
+    const rawName = req.body?.name;
+    const rawPath = req.body?.path;
+    if (typeof rawName !== 'string' || typeof rawPath !== 'string' || !rawName.trim() || !rawPath.trim()) {
       return res.status(400).json({ error: 'Name and path required' });
     }
 
-    if (!fs.existsSync(libPath)) {
+    const trimmedName = rawName.trim();
+    const resolvedPath = path.resolve(rawPath.trim());
+    const dataDir = resolveDataDir();
+
+    if (
+      BLOCKED_EXACT_PATHS.has(resolvedPath) ||
+      resolvedPath === dataDir ||
+      BLOCKED_PREFIXES.some((prefix) => resolvedPath.startsWith(prefix))
+    ) {
+      return res.status(400).json({ error: 'Invalid or restricted library directory path' });
+    }
+
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(resolvedPath);
+    } catch {
       return res.status(400).json({ error: 'Directory does not exist on server' });
+    }
+    if (!stat.isDirectory()) {
+      return res.status(400).json({ error: 'Library path must be a directory' });
+    }
+
+    const realPath = await fs.promises.realpath(resolvedPath).catch(() => resolvedPath);
+    if (
+      BLOCKED_EXACT_PATHS.has(realPath) ||
+      realPath === dataDir ||
+      BLOCKED_PREFIXES.some((prefix) => realPath.startsWith(prefix))
+    ) {
+      return res.status(400).json({ error: 'Invalid or restricted library directory path' });
+    }
+
+    try {
+      await fs.promises.access(resolvedPath, fs.constants.R_OK);
+    } catch {
+      return res.status(400).json({ error: 'Directory is not readable by server' });
     }
 
     const inserted = await db.insert(libraries).values({
-      name,
-      path: libPath,
+      name: trimmedName,
+      path: resolvedPath,
     }).returning();
 
     // Start watching the newly added library

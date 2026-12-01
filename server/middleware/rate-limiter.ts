@@ -8,7 +8,7 @@ interface RateLimitInfo {
 const ipCache = new Map<string, RateLimitInfo>();
 
 // Clean up expired entries every minute to prevent memory leak
-setInterval(() => {
+const cleanupTimer = setInterval(() => {
   const now = Date.now();
   for (const [ip, info] of ipCache.entries()) {
     if (now > info.resetTime) {
@@ -16,6 +16,9 @@ setInterval(() => {
     }
   }
 }, 60 * 1000);
+if (typeof cleanupTimer.unref === 'function') {
+  cleanupTimer.unref();
+}
 
 export function createRateLimiter(options: { windowMs: number; max: number; message: string }) {
   return (req: Request, res: Response, next: NextFunction) => {
