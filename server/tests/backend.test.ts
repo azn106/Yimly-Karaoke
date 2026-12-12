@@ -1372,8 +1372,11 @@ test('Issue 7: Automatically Monitor Media Folder for Changes', { timeout: 30000
   const renameProcessed = await helperWaitFor(async () => {
     const s = await db.select().from(songs).where(eq(songs.libraryId, watchLibId));
     const hasNew = s.some(item => item.title === 'AutoSongRenamed' || item.mainAudioPath === renamedFile);
-    const hasOld = s.some(item => item.mainAudioPath === songFile1);
-    return hasNew && hasOld;
+    const oldRecord = s.find(item => item.id === dbSong1.id);
+    const hasPreservedOld = Boolean(
+      oldRecord && (oldRecord.mainAudioPath === null || oldRecord.mainAudioPath === renamedFile)
+    );
+    return hasNew && hasPreservedOld;
   }, 8000, 300);
 
   assert.strictEqual(renameProcessed, true, 'Renamed file should be imported while preserving previous song record (data-loss safeguard)');
