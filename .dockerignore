@@ -7,6 +7,7 @@ media
 *.log
 .DS_Store
 cookies.txt
+**/cookies.txt
 .env
 .env.local
 .env.*.local

@@ -20,6 +20,12 @@ import {
   isUrlOrUri,
   isValidArtworkUrl,
 } from '../lib/url-validator.js';
+import {
+  getYtDlpCookieArgs,
+  getYtDlpCookiesStatus,
+  saveYtDlpCookies,
+  deleteYtDlpCookies,
+} from '../lib/ytdlp-cookies.js';
 
 const execFilePromise = promisify(execFile);
 
@@ -141,6 +147,73 @@ router.post('/settings', requireAdmin, async (req, res) => {
   }
 });
 
+// -------------------------------------------------------------------
+// YOUTUBE COOKIES MANAGEMENT ENDPOINTS (ADMIN ONLY)
+// -------------------------------------------------------------------
+
+router.get('/cookies', requireAdmin, (_req, res) => {
+  try {
+    const status = getYtDlpCookiesStatus();
+    res.json(status);
+  } catch {
+    res.status(500).json({ error: 'Failed to check YouTube cookies status' });
+  }
+});
+
+const handleSaveCookies = (req: any, res: any) => {
+  try {
+    const rawContent =
+      typeof req.body === 'string'
+        ? req.body
+        : typeof req.body?.content === 'string'
+          ? req.body.content
+          : null;
+
+    if (rawContent === null) {
+      return res.status(400).json({
+        error: 'Cookie file content is required as plain text or JSON { content }.',
+        status: getYtDlpCookiesStatus(),
+      });
+    }
+
+    const result = saveYtDlpCookies(rawContent);
+    if (!result.success) {
+      return res.status(400).json({
+        error: result.error || 'Invalid Netscape cookie file.',
+        status: result.status,
+      });
+    }
+
+    return res.json({
+      message: 'YouTube cookies uploaded and validated successfully.',
+      status: result.status,
+    });
+  } catch {
+    return res.status(500).json({ error: 'Failed to save YouTube cookies' });
+  }
+};
+
+router.post('/cookies', requireAdmin, handleSaveCookies);
+router.put('/cookies', requireAdmin, handleSaveCookies);
+
+router.delete('/cookies', requireAdmin, (_req, res) => {
+  try {
+    const result = deleteYtDlpCookies();
+    if (!result.success) {
+      return res.status(500).json({
+        error: result.error || 'Failed to remove YouTube cookies.',
+        status: result.status,
+      });
+    }
+    return res.json({
+      message: 'YouTube cookies removed.',
+      status: result.status,
+    });
+  } catch {
+    return res.status(500).json({ error: 'Failed to remove YouTube cookies' });
+  }
+});
+
 import { cleanString, detectTrackIntent, normalizeCanonicalMetadata } from '../lib/canonical-metadata.js';
 
 // -------------------------------------------------------------------
@@ -155,10 +228,21 @@ function matchesYouTubeArtistToChannel(artist: string, channel: string): boolean
   return Boolean(normalizedArtist && normalizedChannel && normalizedArtist === normalizedChannel);
 }
 
-export function buildYtDlpMetadataArgs(url: string, isPlaylist: boolean): string[] {
+export function buildYtDlpMetadataArgs(
+  url: string,
+  isPlaylist: boolean,
+  cookiesPath?: string | null
+): string[] {
+  const cookieArgs =
+    cookiesPath === undefined
+      ? getYtDlpCookieArgs()
+      : typeof cookiesPath === 'string' && cookiesPath.trim().length > 0
+        ? ['--cookies', cookiesPath.trim()]
+        : [];
+
   return isPlaylist
-    ? ['--ignore-errors', '--dump-json', '--js-runtimes', 'node', url]
-    : ['--dump-json', '--js-runtimes', 'node', url];
+    ? ['--ignore-errors', '--dump-json', '--js-runtimes', 'node', ...cookieArgs, url]
+    : ['--dump-json', '--js-runtimes', 'node', ...cookieArgs, url];
 }
 
 export async function resolveUrlOrQuery(urlOrQuery: string, requestedOffset = 0): Promise<any> {

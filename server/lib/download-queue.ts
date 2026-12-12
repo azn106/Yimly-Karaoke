@@ -11,6 +11,7 @@ import { fetchLyrics, saveLrcSidecar, stripLrcTimestamps } from './lyrics.js';
 import { matchSpotifyTrackToYouTube } from './youtube-matcher.js';
 import { isPreviewMode, simulateDownload } from './preview-mode.js';
 import { validateAndCanonicalizeYouTubeUrl, isValidArtworkUrl } from './url-validator.js';
+import { ensureYtDlpCookiesDir, getYtDlpCookieArgs } from './ytdlp-cookies.js';
 
 const execFilePromise = promisify(execFile);
 const execPromise = promisify(exec);
@@ -193,8 +194,12 @@ export function sanitizeErrorMessage(msg?: string, stderr?: string): string {
     return `__URL_TOKEN_${urls.length - 1}__`;
   });
 
-  // Strip absolute filesystem paths (starting with / followed by path segments)
-  const cleanedPaths = withPlaceholders
+  // Strip --cookies flags/headers and absolute filesystem paths (starting with / followed by path segments)
+  const scrubbedCookies = withPlaceholders
+    .replace(/--cookies(?:=|\s+)(?:"[^"]*"|'[^']*'|\S+)/gi, '--cookies [redacted]')
+    .replace(/\b(?:cookie|set-cookie)\s*:\s*[^\n]+/gi, 'cookie: [redacted]');
+
+  const cleanedPaths = scrubbedCookies
     .replace(/(^|[\s"'`(=])\/(?:[a-zA-Z0-9_.-]+\/)+[a-zA-Z0-9_.-]*/g, '$1')
     .replace(/\s{2,}/g, ' ')
     .trim();
@@ -281,7 +286,15 @@ export function buildYtDlpAudioDownloadArgs(params: {
   quality: string;
   outputTemplate: string;
   url: string;
+  cookiesPath?: string | null;
 }): string[] {
+  const cookieArgs =
+    params.cookiesPath === undefined
+      ? getYtDlpCookieArgs()
+      : typeof params.cookiesPath === 'string' && params.cookiesPath.trim().length > 0
+        ? ['--cookies', params.cookiesPath.trim()]
+        : [];
+
   return [
     '-x',
     '--audio-format', params.audioFormat,
@@ -289,6 +302,7 @@ export function buildYtDlpAudioDownloadArgs(params: {
     '--no-playlist',
     '--max-filesize', '100M',
     '--js-runtimes', 'node',
+    ...cookieArgs,
     '-o', params.outputTemplate,
     params.url,
   ];
@@ -439,6 +453,8 @@ export class DownloadQueueManager {
     this.initialized = true;
 
     try {
+      ensureYtDlpCookiesDir();
+
       // Keep the global pipeline serial even if a legacy concurrency setting exists.
       this.maxConcurrency = 1;
 

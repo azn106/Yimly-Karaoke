@@ -3,7 +3,8 @@ import { useOutletContext } from 'react-router-dom';
 import { 
   Plus, Folder, RefreshCw, Trash2, AlertCircle, HardDrive, 
   ShieldCheck, Type, AlignLeft, AlignCenter, AlignRight, RotateCcw, Sparkles, Download, Save, Check,
-  Layers, Zap, Sliders, Eye, Shield, Music, Volume2, Shuffle, ListMusic, ChevronUp, ChevronDown
+  Layers, Zap, Sliders, Eye, Shield, Music, Volume2, Shuffle, ListMusic, ChevronUp, ChevronDown,
+  Upload, FileText
 } from 'lucide-react';
 import { getAuthToken } from '../lib/auth';
 import { AutoResponsiveLyrics } from '../components/AutoResponsiveLyrics';
@@ -97,6 +98,24 @@ export default function Settings() {
   const [savingDlSettings, setSavingDlSettings] = useState(false);
   const [dlSavedMessage, setDlSavedMessage] = useState('');
 
+  // YouTube cookies.txt State (Admin-only, never displays cookie values)
+  const [ytCookiesStatus, setYtCookiesStatus] = useState<{
+    configured: boolean;
+    exists: boolean;
+    readable: boolean;
+    validFormat: boolean;
+    cookieCount: number;
+    updatedAt: string | null;
+    path: string;
+    error: string | null;
+  } | null>(null);
+  const [loadingYtCookies, setLoadingYtCookies] = useState(false);
+  const [uploadingYtCookies, setUploadingYtCookies] = useState(false);
+  const [deletingYtCookies, setDeletingYtCookies] = useState(false);
+  const [confirmRemoveYtCookies, setConfirmRemoveYtCookies] = useState(false);
+  const [ytCookiesNotice, setYtCookiesNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const ytCookiesInputRef = useRef<HTMLInputElement | null>(null);
+
   // Background Music Settings State
   const [bgmSettings, setBgmSettings] = useState<BackgroundMusicSettings>(getBackgroundMusicSettings);
   const [savingBgmSettings, setSavingBgmSettings] = useState(false);
@@ -138,6 +157,7 @@ export default function Settings() {
   useEffect(() => {
     fetchLibraries();
     fetchDlSettings();
+    fetchYtCookiesStatus();
     fetchPlaylists();
     fetchServerLyricsSettings().then((srv) => {
       if (srv) {
@@ -199,6 +219,90 @@ export default function Settings() {
       }
     } catch (e) {
       console.error('Failed to fetch downloader settings:', e);
+    }
+  };
+
+  const fetchYtCookiesStatus = async () => {
+    setLoadingYtCookies(true);
+    try {
+      const res = await fetch('/api/downloader/cookies');
+      if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
+        setYtCookiesStatus(await res.json());
+      }
+    } catch (e) {
+      console.error('Failed to fetch YouTube cookies status:', e);
+    } finally {
+      setLoadingYtCookies(false);
+    }
+  };
+
+  const handleUploadYtCookies = async (file: File) => {
+    setUploadingYtCookies(true);
+    setYtCookiesNotice(null);
+    setConfirmRemoveYtCookies(false);
+    try {
+      const content = await file.text();
+      const res = await fetch('/api/downloader/cookies', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (data?.status) {
+        setYtCookiesStatus(data.status);
+      }
+      if (!res.ok) {
+        setYtCookiesNotice({
+          type: 'error',
+          text: data?.error || 'Failed to upload YouTube cookies.',
+        });
+      } else {
+        setYtCookiesNotice({
+          type: 'success',
+          text: data?.message || 'YouTube cookies uploaded and validated.',
+        });
+      }
+    } catch {
+      setYtCookiesNotice({
+        type: 'error',
+        text: 'Network error while uploading YouTube cookies.',
+      });
+    } finally {
+      setUploadingYtCookies(false);
+      if (ytCookiesInputRef.current) {
+        ytCookiesInputRef.current.value = '';
+      }
+    }
+  };
+
+  const handleDeleteYtCookies = async () => {
+    setDeletingYtCookies(true);
+    setYtCookiesNotice(null);
+    try {
+      const res = await fetch('/api/downloader/cookies', { method: 'DELETE' });
+      const data = await res.json().catch(() => ({}));
+      if (data?.status) {
+        setYtCookiesStatus(data.status);
+      }
+      if (!res.ok) {
+        setYtCookiesNotice({
+          type: 'error',
+          text: data?.error || 'Failed to remove YouTube cookies.',
+        });
+      } else {
+        setConfirmRemoveYtCookies(false);
+        setYtCookiesNotice({
+          type: 'success',
+          text: data?.message || 'YouTube cookies removed.',
+        });
+      }
+    } catch {
+      setYtCookiesNotice({
+        type: 'error',
+        text: 'Network error while removing YouTube cookies.',
+      });
+    } finally {
+      setDeletingYtCookies(false);
     }
   };
 
@@ -1214,6 +1318,172 @@ export default function Settings() {
             </button>
           </div>
         </form>
+
+        {/* YouTube Authentication (cookies.txt) Management */}
+        <div
+          className="bg-[#141622] border border-white/10 rounded-2xl p-6 space-y-4"
+          id="youtube-cookies-settings"
+          data-testid="youtube-cookies-card"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="p-2 bg-[#08090E] border border-white/10 text-[#F472B6] rounded-xl shrink-0">
+                <ShieldCheck className="w-4 h-4" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-white">YouTube Authentication (cookies.txt)</h3>
+                <p className="text-xs text-zinc-400 mt-0.5">
+                  Optional Netscape cookie file used by yt-dlp for YouTube Music and YouTube downloads. Stored privately on persistent storage and never displayed after upload.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0 self-start sm:self-center">
+              {ytCookiesStatus?.configured ? (
+                <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 text-[11px] font-bold">
+                  Configured &amp; Valid
+                </span>
+              ) : ytCookiesStatus?.exists ? (
+                <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-400 text-[11px] font-bold">
+                  {!ytCookiesStatus.readable ? 'Unreadable' : 'Invalid Format'}
+                </span>
+              ) : (
+                <span className="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-zinc-400 text-[11px] font-bold">
+                  Not Configured
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3.5 bg-[#08090E] border border-white/5 rounded-xl text-xs">
+            <div>
+              <span className="text-[10px] uppercase tracking-wider text-zinc-500 block font-bold">Storage Path</span>
+              <span className="font-mono text-zinc-300 break-all">{ytCookiesStatus?.path || '/data/yt-dlp/cookies.txt'}</span>
+            </div>
+            <div>
+              <span className="text-[10px] uppercase tracking-wider text-zinc-500 block font-bold">Cookie Entries</span>
+              <span className="font-mono text-zinc-300">
+                {ytCookiesStatus?.configured ? `${ytCookiesStatus.cookieCount} valid entries` : '—'}
+              </span>
+            </div>
+            <div>
+              <span className="text-[10px] uppercase tracking-wider text-zinc-500 block font-bold">Last Updated</span>
+              <span className="font-mono text-zinc-300">
+                {ytCookiesStatus?.updatedAt ? new Date(ytCookiesStatus.updatedAt).toLocaleString() : 'Never'}
+              </span>
+            </div>
+          </div>
+
+          {ytCookiesStatus?.error && (
+            <div className="flex items-center gap-2 p-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-xs text-amber-300">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{ytCookiesStatus.error}</span>
+            </div>
+          )}
+
+          {ytCookiesNotice && (
+            <div
+              className={`flex items-center gap-2 p-3 rounded-xl border text-xs ${
+                ytCookiesNotice.type === 'success'
+                  ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
+                  : 'bg-rose-500/10 border-rose-500/20 text-rose-300'
+              }`}
+            >
+              {ytCookiesNotice.type === 'success' ? (
+                <Check className="w-4 h-4 shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 shrink-0" />
+              )}
+              <span>{ytCookiesNotice.text}</span>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-3 pt-1">
+            <input
+              ref={ytCookiesInputRef}
+              type="file"
+              accept=".txt,text/plain"
+              className="hidden"
+              data-testid="yt-cookies-file-input"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) {
+                  void handleUploadYtCookies(file);
+                }
+              }}
+            />
+
+            <button
+              type="button"
+              disabled={uploadingYtCookies}
+              data-testid="yt-cookies-upload-btn"
+              onClick={() => ytCookiesInputRef.current?.click()}
+              className="px-4 py-2 bg-[#F472B6] hover:bg-[#DB2777] disabled:opacity-50 text-white font-bold text-xs rounded-xl flex items-center gap-2 transition-all cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>
+                {uploadingYtCookies
+                  ? 'Validating & Saving...'
+                  : ytCookiesStatus?.exists
+                    ? 'Replace cookies.txt'
+                    : 'Upload cookies.txt'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={loadingYtCookies}
+              data-testid="yt-cookies-refresh-btn"
+              onClick={() => void fetchYtCookiesStatus()}
+              className="px-3.5 py-2 bg-white/5 hover:bg-white/10 disabled:opacity-50 text-zinc-300 hover:text-white border border-white/10 font-semibold text-xs rounded-xl flex items-center gap-1.5 transition-all cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingYtCookies ? 'animate-spin' : ''}`} />
+              <span>Refresh Status</span>
+            </button>
+
+            {ytCookiesStatus?.exists && !confirmRemoveYtCookies && (
+              <button
+                type="button"
+                disabled={deletingYtCookies}
+                data-testid="yt-cookies-remove-btn"
+                onClick={() => setConfirmRemoveYtCookies(true)}
+                className="px-3.5 py-2 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/20 font-semibold text-xs rounded-xl flex items-center gap-1.5 transition-all cursor-pointer ml-auto"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Remove Cookies</span>
+              </button>
+            )}
+
+            {ytCookiesStatus?.exists && confirmRemoveYtCookies && (
+              <div className="flex items-center gap-2 ml-auto">
+                <button
+                  type="button"
+                  disabled={deletingYtCookies}
+                  data-testid="yt-cookies-confirm-remove-btn"
+                  onClick={() => void handleDeleteYtCookies()}
+                  className="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-xl transition-all cursor-pointer"
+                >
+                  {deletingYtCookies ? 'Removing...' : 'Confirm Remove'}
+                </button>
+                <button
+                  type="button"
+                  disabled={deletingYtCookies}
+                  onClick={() => setConfirmRemoveYtCookies(false)}
+                  className="px-3 py-2 bg-white/5 hover:bg-white/10 text-zinc-300 font-semibold text-xs rounded-xl border border-white/10 transition-all cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-start gap-2 text-[11px] text-zinc-500">
+            <FileText className="w-3.5 h-3.5 mt-0.5 shrink-0 text-zinc-400" />
+            <span>
+              Export cookies from an authenticated YouTube / YouTube Music browser session in Netscape HTTP Cookie File format (<code className="text-zinc-300">.txt</code>). Existing valid cookies remain untouched if a replacement upload fails validation.
+            </span>
+          </div>
+        </div>
       </section>
 
       {/* ========================================================= */}

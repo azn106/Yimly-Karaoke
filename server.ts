@@ -53,6 +53,11 @@ app.use((req, res, next) => {
   next();
 });
 
+app.use(
+  '/api/downloader/cookies',
+  express.json({ limit: '5mb' }),
+  express.text({ type: ['text/plain', 'text/*'], limit: '5mb' })
+);
 app.use(express.json());
 app.use(cookieParser());
 

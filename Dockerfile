@@ -22,6 +22,7 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=3000
 ENV DATA_DIR=/app/data
+ENV YTDLP_COOKIES_PATH=/data/yt-dlp/cookies.txt
 ENV DEBIAN_FRONTEND=noninteractive
 ENV NVIDIA_VISIBLE_DEVICES=all
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
@@ -62,7 +63,7 @@ COPY --from=builder /app/server/lib/split.py ./server/lib/split.py
 COPY --from=builder /app/server/db/migrations ./server/db/migrations
 
 # Create persistent mount points
-RUN mkdir -p /app/data /media
+RUN mkdir -p /app/data /media /data/yt-dlp
 
 # Expose HTTP port
 EXPOSE 3000

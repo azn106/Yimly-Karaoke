@@ -14,3 +14,4 @@ backups/
 *.sqlite
 *.sqlite3
 cookies.txt
+**/cookies.txt
