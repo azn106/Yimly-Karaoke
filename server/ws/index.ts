@@ -4,8 +4,9 @@ import { sessions, queueItems, songs, artists, settings, users, controllers } fr
 import { eq, asc, and, isNotNull } from 'drizzle-orm';
 import { withSessionLock } from '../lib/session-lock.js';
 import { LyricsAppearanceSettings, DEFAULT_LYRICS_SETTINGS, resolveLyricsSettings } from '../lib/lyrics-settings.js';
-import { getJwtSecret } from '../lib/auth-config.js';
 import jwt from 'jsonwebtoken';
+
+const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret_for_dev';
 
 function extractToken(req: any, params: URLSearchParams): string | null {
   const queryToken = params.get('token');
@@ -28,7 +29,7 @@ function extractToken(req: any, params: URLSearchParams): string | null {
 async function authenticateUser(token: string | null): Promise<{ id: number; role: string; username: string } | null> {
   if (!token) return null;
   try {
-    const decoded = jwt.verify(token, getJwtSecret()) as any;
+    const decoded = jwt.verify(token, JWT_SECRET) as any;
     if (!decoded || !decoded.id) return null;
     const u = await db.select({ id: users.id, role: users.role, username: users.username })
       .from(users)
@@ -242,7 +243,6 @@ export function setupWebSockets(wss: WebSocketServer) {
     }
 
     (ws as any).isHost = isHost;
-    (ws as any).isHostRequested = isHostRequested;
     (ws as any).isAdmin = authUser?.role === 'administrator';
     (ws as any).sessionId = sessionId;
     (ws as any).userId = authUser?.id || null;
@@ -290,10 +290,7 @@ export function setupWebSockets(wss: WebSocketServer) {
     ws.on('message', async (message) => {
       try {
         const data = JSON.parse(message.toString());
-        const socketIsHost = Boolean(
-          (ws as any).isHostRequested &&
-          ((ws as any).isAdmin || ((ws as any).userId && (ws as any).userId === room.hostId))
-        );
+        const socketIsHost = Boolean((ws as any).isAdmin || ((ws as any).userId && (ws as any).userId === room.hostId));
         
         switch (data.type) {
           case 'HEARTBEAT':
@@ -468,31 +465,20 @@ export function setupWebSockets(wss: WebSocketServer) {
               console.warn(`[WS] Unauthorized non-host attempted OFFSET_CHANGED on session ${sessionId}`);
               break;
             }
-            const rawOffset = Number(data.payload?.offset);
-            if (!Number.isFinite(rawOffset)) break;
-            const offsetVal = Math.max(-60000, Math.min(60000, Math.round(rawOffset)));
+            const offsetVal = Math.round(Number(data.payload?.offset) || 0);
             const targetSongId = data.payload?.songId ? Number(data.payload.songId) : room.currentSongId;
             const format = data.payload?.format === 'elrc' ? 'elrc' : (data.payload?.format === 'lrc' ? 'lrc' : undefined);
-
-            const parsedLrcOverride = data.payload?.lrcOffset !== undefined ? Number(data.payload.lrcOffset) : undefined;
-            const parsedElrcOverride = data.payload?.elrcOffset !== undefined ? Number(data.payload.elrcOffset) : undefined;
-            if (parsedLrcOverride !== undefined && !Number.isFinite(parsedLrcOverride)) break;
-            if (parsedElrcOverride !== undefined && !Number.isFinite(parsedElrcOverride)) break;
 
             if (format === 'elrc') {
               room.elrcOffset = offsetVal;
             } else if (format === 'lrc') {
               room.lrcOffset = offsetVal;
             }
-            if (parsedLrcOverride !== undefined) {
-              room.lrcOffset = Math.max(-60000, Math.min(60000, Math.round(parsedLrcOverride)));
-            }
-            if (parsedElrcOverride !== undefined) {
-              room.elrcOffset = Math.max(-60000, Math.min(60000, Math.round(parsedElrcOverride)));
-            }
+            if (data.payload?.lrcOffset !== undefined) room.lrcOffset = Math.round(Number(data.payload.lrcOffset));
+            if (data.payload?.elrcOffset !== undefined) room.elrcOffset = Math.round(Number(data.payload.elrcOffset));
             room.lyricOffset = offsetVal;
 
-            if (targetSongId && Number.isInteger(targetSongId) && targetSongId > 0) {
+            if (targetSongId) {
               try {
                 const updateObj: any = { lyricOffset: offsetVal };
                 if (format === 'elrc') {
@@ -500,8 +486,8 @@ export function setupWebSockets(wss: WebSocketServer) {
                 } else if (format === 'lrc') {
                   updateObj.lrcOffset = offsetVal;
                 }
-                if (parsedLrcOverride !== undefined) updateObj.lrcOffset = room.lrcOffset;
-                if (parsedElrcOverride !== undefined) updateObj.elrcOffset = room.elrcOffset;
+                if (data.payload?.lrcOffset !== undefined) updateObj.lrcOffset = Math.round(Number(data.payload.lrcOffset));
+                if (data.payload?.elrcOffset !== undefined) updateObj.elrcOffset = Math.round(Number(data.payload.elrcOffset));
 
                 await db.update(songs).set(updateObj).where(eq(songs.id, targetSongId));
               } catch (e) {
@@ -575,84 +561,61 @@ export function setupWebSockets(wss: WebSocketServer) {
               console.warn(`[WS] Unauthorized non-host attempted SONG_CHANGED on session ${sessionId}`);
               break;
             }
-            const requestedSongId = data.payload?.songId ? Number(data.payload.songId) : null;
-            const requestedQueueItemId = data.payload?.queueItemId ? Number(data.payload.queueItemId) : null;
+            room.currentSongId = data.payload.songId ? Number(data.payload.songId) : null;
+            room.currentQueueItemId = data.payload.queueItemId || null;
+            room.position = 0;
+            room.playing = true;
 
-            await withSessionLock(sessionId, async () => {
-              let validSongRec: Array<{ lrcOffset: number | null; elrcOffset: number | null; lyricOffset: number | null }> = [];
-              if (requestedSongId !== null) {
-                if (!Number.isInteger(requestedSongId) || requestedSongId <= 0) return;
-                validSongRec = await db.select({
+            // Load song's saved offsets
+            if (room.currentSongId) {
+              try {
+                const songRec = await db.select({
                   lrcOffset: songs.lrcOffset,
                   elrcOffset: songs.elrcOffset,
                   lyricOffset: songs.lyricOffset,
-                }).from(songs).where(eq(songs.id, requestedSongId)).limit(1);
-                if (validSongRec.length === 0) return;
-              }
+                }).from(songs).where(eq(songs.id, room.currentSongId)).limit(1);
 
-              let validatedQueueItemId: number | null = null;
-              if (requestedQueueItemId !== null) {
-                if (!Number.isInteger(requestedQueueItemId) || requestedQueueItemId <= 0) return;
-                const qItem = await db.select({ id: queueItems.id, songId: queueItems.songId })
-                  .from(queueItems)
-                  .where(and(eq(queueItems.id, requestedQueueItemId), eq(queueItems.sessionId, sessionId)))
-                  .limit(1);
-                if (qItem.length === 0) return;
-                if (requestedSongId !== null && qItem[0].songId !== null && qItem[0].songId !== requestedSongId) return;
-                validatedQueueItemId = qItem[0].id;
-              }
-
-              const syncUpdates: any[] = [
-                db.update(queueItems)
-                  .set({ status: 'finished' })
-                  .where(and(eq(queueItems.sessionId, sessionId), eq(queueItems.status, 'playing'))),
-              ];
-              if (validatedQueueItemId !== null) {
-                syncUpdates.push(
-                  db.update(queueItems)
-                    .set({ status: 'playing' })
-                    .where(and(eq(queueItems.id, validatedQueueItemId), eq(queueItems.sessionId, sessionId)))
-                );
-              }
-              await db.batch(syncUpdates as [any, ...any[]]);
-
-              room.currentSongId = requestedSongId;
-              room.currentQueueItemId = validatedQueueItemId;
-              room.position = 0;
-              room.playing = Boolean(requestedSongId);
-
-              if (validSongRec.length > 0) {
-                room.lrcOffset = typeof validSongRec[0].lrcOffset === 'number' ? validSongRec[0].lrcOffset : (validSongRec[0].lyricOffset ?? 0);
-                room.elrcOffset = typeof validSongRec[0].elrcOffset === 'number' ? validSongRec[0].elrcOffset : (validSongRec[0].lyricOffset ?? 0);
-                room.lyricOffset = validSongRec[0].lyricOffset ?? 0;
-              } else {
+                if (songRec.length > 0) {
+                  room.lrcOffset = typeof songRec[0].lrcOffset === 'number' ? songRec[0].lrcOffset : (songRec[0].lyricOffset ?? 0);
+                  room.elrcOffset = typeof songRec[0].elrcOffset === 'number' ? songRec[0].elrcOffset : (songRec[0].lyricOffset ?? 0);
+                  room.lyricOffset = songRec[0].lyricOffset ?? 0;
+                } else {
+                  room.lrcOffset = 0;
+                  room.elrcOffset = 0;
+                  room.lyricOffset = 0;
+                }
+              } catch (e) {
                 room.lrcOffset = 0;
                 room.elrcOffset = 0;
                 room.lyricOffset = 0;
               }
+            } else {
+              room.lrcOffset = 0;
+              room.elrcOffset = 0;
+              room.lyricOffset = 0;
+            }
 
-              broadcastToRoom(sessionId, {
-                type: 'SONG_CHANGED',
-                payload: {
-                  songId: room.currentSongId,
-                  queueItemId: room.currentQueueItemId,
-                  playing: room.playing,
-                  position: 0,
-                  lrcOffset: room.lrcOffset,
-                  elrcOffset: room.elrcOffset,
-                  lyricOffset: room.lyricOffset
-                }
-              });
+            broadcastToRoom(sessionId, { 
+              type: 'SONG_CHANGED', 
+              payload: { 
+                songId: room.currentSongId, 
+                queueItemId: room.currentQueueItemId,
+                playing: true,
+                position: 0,
+                lrcOffset: room.lrcOffset,
+                elrcOffset: room.elrcOffset,
+                lyricOffset: room.lyricOffset
+              } 
+            });
 
-              broadcastToRoom(sessionId, {
-                type: 'OFFSET_CHANGED',
-                payload: {
-                  offset: room.lyricOffset,
-                  lrcOffset: room.lrcOffset,
-                  elrcOffset: room.elrcOffset,
-                  songId: room.currentSongId
-                }
-              });
+            broadcastToRoom(sessionId, {
+              type: 'OFFSET_CHANGED',
+              payload: {
+                offset: room.lyricOffset,
+                lrcOffset: room.lrcOffset,
+                elrcOffset: room.elrcOffset,
+                songId: room.currentSongId
+              }
             });
             break;
           }
@@ -823,42 +786,32 @@ async function findAndPromoteNextEligibleItem(sessionId: string) {
 
   if (hasStrictlyIncreasingPositions) {
     const reorderedPrefix = [nextItem, ...bypassed];
-    const updates = reorderedPrefix.map((item, i) => {
+    for (let i = 0; i < reorderedPrefix.length; i++) {
       const updateFields: { position: number; status?: 'pending' | 'playing' | 'finished' } = {
         position: prefixPositions[i],
       };
       if (i === 0) {
         updateFields.status = 'playing';
       }
-      return db.update(queueItems)
+      await db.update(queueItems)
         .set(updateFields)
-        .where(eq(queueItems.id, item.id));
-    });
-    if (updates.length === 1) {
-      await updates[0];
-    } else if (updates.length > 1) {
-      await db.batch(updates as [any, ...any[]]);
+        .where(eq(queueItems.id, reorderedPrefix[i].id));
     }
     return { ...nextItem, position: prefixPositions[0], status: 'playing' };
   }
 
   const basePos = pendingItems[0].position;
   const reorderedAll = [nextItem, ...bypassed, ...pendingItems.slice(readyIndex + 1)];
-  const updates = reorderedAll.map((item, i) => {
+  for (let i = 0; i < reorderedAll.length; i++) {
     const updateFields: { position: number; status?: 'pending' | 'playing' | 'finished' } = {
       position: basePos + i,
     };
     if (i === 0) {
       updateFields.status = 'playing';
     }
-    return db.update(queueItems)
+    await db.update(queueItems)
       .set(updateFields)
-      .where(eq(queueItems.id, item.id));
-  });
-  if (updates.length === 1) {
-    await updates[0];
-  } else if (updates.length > 1) {
-    await db.batch(updates as [any, ...any[]]);
+      .where(eq(queueItems.id, reorderedAll[i].id));
   }
   return { ...nextItem, position: basePos, status: 'playing' };
 }

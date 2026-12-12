@@ -339,31 +339,10 @@ export function parseQrc(qrcText: string): RawLyricLine[] {
   return parsedLines;
 }
 
-const QQ_SESSION_TTL_MS = 30 * 60 * 1000;
+let qqSession: { uid: string; sid: string; userip: string } | null = null;
 
-interface QQSessionInfo {
-  uid: string;
-  sid: string;
-  userip: string;
-}
-
-let qqSession: QQSessionInfo | null = null;
-let qqSessionFetchedAt = 0;
-let qqSessionInFlight: Promise<QQSessionInfo> | null = null;
-
-export function resetQQSessionCacheForTests(): void {
-  qqSession = null;
-  qqSessionFetchedAt = 0;
-  qqSessionInFlight = null;
-}
-
-export async function getQQSession(): Promise<QQSessionInfo> {
-  if (qqSession && Date.now() - qqSessionFetchedAt < QQ_SESSION_TTL_MS) {
-    return qqSession;
-  }
-  if (qqSessionInFlight) {
-    return qqSessionInFlight;
-  }
+async function getQQSession(): Promise<{ uid: string; sid: string; userip: string }> {
+  if (qqSession) return qqSession;
 
   const comm = {
     ct: 11,
@@ -377,47 +356,39 @@ export async function getQQSession(): Promise<QQSessionInfo> {
     udid: '0',
   };
 
-  qqSessionInFlight = (async () => {
-    try {
-      const sessPayload = {
-        comm,
-        request: {
-          method: 'GetSession',
-          module: 'music.getSession.session',
-          param: { caller: 0, uid: '0', vkey: 0 },
-        },
-      };
+  try {
+    const sessPayload = {
+      comm,
+      request: {
+        method: 'GetSession',
+        module: 'music.getSession.session',
+        param: { caller: 0, uid: '0', vkey: 0 },
+      },
+    };
 
-      const sessRes = await fetch('https://u.y.qq.com/cgi-bin/musicu.fcg', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(sessPayload),
-        signal: AbortSignal.timeout(8000),
-      });
+    const sessRes = await fetch('https://u.y.qq.com/cgi-bin/musicu.fcg', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(sessPayload),
+      signal: AbortSignal.timeout(8000),
+    });
 
-      if (sessRes.ok) {
-        const sessData: any = await sessRes.json();
-        const session = sessData?.request?.data?.session;
-        if (session && (session.uid || session.sid)) {
-          qqSession = {
-            uid: session.uid || '0',
-            sid: session.sid || '0',
-            userip: session.userip || '',
-          };
-          qqSessionFetchedAt = Date.now();
-          return qqSession;
-        }
+    if (sessRes.ok) {
+      const sessData: any = await sessRes.json();
+      const session = sessData?.request?.data?.session;
+      if (session) {
+        qqSession = {
+          uid: session.uid || '0',
+          sid: session.sid || '0',
+          userip: session.userip || '',
+        };
+        return qqSession;
       }
-    } catch {
-      // Do not cache transient fallback responses so subsequent requests can recover
     }
+  } catch {}
 
-    return { uid: '0', sid: '0', userip: '' };
-  })().finally(() => {
-    qqSessionInFlight = null;
-  });
-
-  return qqSessionInFlight;
+  qqSession = { uid: '0', sid: '0', userip: '' };
+  return qqSession;
 }
 
 /**

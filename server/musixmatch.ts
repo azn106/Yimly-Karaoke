@@ -2,7 +2,6 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { getSettings, sanitizeLeadInMs } from './karaoke-sync-config.js';
-import { resolveDataDir } from './lib/paths.js';
 
 const HMAC_SECRET = 'IEJ5E8XFaHQvIQNfs7IC';
 const BASE_URL = 'https://apic-desktop.musixmatch.com/ws/1.1';
@@ -10,16 +9,12 @@ const APP_ID = 'web-desktop-app-v1.0';
 
 let cachedToken: string | null = null;
 let tokenExpiresAt = 0;
-
-export function getMusixmatchTokenCachePath(): string {
-  return path.join(resolveDataDir(), '.musixmatch_token');
-}
+const TOKEN_CACHE_FILE = path.join(process.cwd(), '.musixmatch_token');
 
 function loadPersistedToken(): { token: string; expiresAt: number } | null {
   try {
-    const cacheFile = getMusixmatchTokenCachePath();
-    if (fs.existsSync(cacheFile)) {
-      const data = JSON.parse(fs.readFileSync(cacheFile, 'utf-8'));
+    if (fs.existsSync(TOKEN_CACHE_FILE)) {
+      const data = JSON.parse(fs.readFileSync(TOKEN_CACHE_FILE, 'utf-8'));
       if (data.token && (data.expiresAt ? Date.now() < data.expiresAt : true)) {
         return data;
       }
@@ -30,9 +25,7 @@ function loadPersistedToken(): { token: string; expiresAt: number } | null {
 
 function savePersistedToken(token: string, expiresAt: number) {
   try {
-    const cacheFile = getMusixmatchTokenCachePath();
-    fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
-    fs.writeFileSync(cacheFile, JSON.stringify({ token, expiresAt }), 'utf-8');
+    fs.writeFileSync(TOKEN_CACHE_FILE, JSON.stringify({ token, expiresAt }), 'utf-8');
   } catch {}
 }
 
@@ -40,9 +33,8 @@ export function clearPersistedToken(): void {
   cachedToken = null;
   tokenExpiresAt = 0;
   try {
-    const cacheFile = getMusixmatchTokenCachePath();
-    if (fs.existsSync(cacheFile)) {
-      fs.unlinkSync(cacheFile);
+    if (fs.existsSync(TOKEN_CACHE_FILE)) {
+      fs.unlinkSync(TOKEN_CACHE_FILE);
     }
   } catch {}
 }

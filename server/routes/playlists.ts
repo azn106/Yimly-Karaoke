@@ -7,7 +7,6 @@ import { playlists, playlistSongs, songs, artists, albums, users, playlistShares
 import { eq, and, or, asc, sql, inArray } from 'drizzle-orm';
 import { requireAuth, AuthenticatedRequest } from '../middleware/auth.js';
 import { formatArtistDisplay } from '../lib/artist-utils.js';
-import { resolveDataDir } from '../lib/paths.js';
 import { getSongArtistsMap } from './songs.js';
 import { z } from 'zod';
 
@@ -253,7 +252,7 @@ router.get('/:id', async (req: AuthenticatedRequest, res) => {
       });
     }
 
-    const formattedSongs = await Promise.all(pSongs.map(async s => {
+    const formattedSongs = pSongs.map(s => {
       if (!s.id) {
         return {
           playlistSongId: s.playlistSongId,
@@ -280,13 +279,9 @@ router.get('/:id', async (req: AuthenticatedRequest, res) => {
       const hasOriginal = !!(s.mainAudioPath && s.mainAudioPath.trim().length > 0) || (s.variant === 'original' && !s.instrumentalAudioPath);
       const hasInstrumental = !!(s.instrumentalAudioPath && s.instrumentalAudioPath.trim().length > 0) || s.variant === 'instrumental';
       // Preserve playlist data but don't advertise playback when neither audio file is accessible.
-      const candidatePaths = [s.mainAudioPath, s.instrumentalAudioPath].filter(
-        (audioPath): audioPath is string => typeof audioPath === 'string' && audioPath.trim().length > 0
+      const hasAccessibleAudio = [s.mainAudioPath, s.instrumentalAudioPath].some(
+        audioPath => typeof audioPath === 'string' && audioPath.trim().length > 0 && fs.existsSync(audioPath)
       );
-      const accessChecks = await Promise.all(
-        candidatePaths.map(audioPath => fs.promises.access(audioPath).then(() => true, () => false))
-      );
-      const hasAccessibleAudio = accessChecks.some(Boolean);
       return {
         playlistSongId: s.playlistSongId,
         position: s.position,
@@ -306,18 +301,14 @@ router.get('/:id', async (req: AuthenticatedRequest, res) => {
         hasInstrumental,
         isUnavailable: !hasAccessibleAudio,
       };
-    }));
-
-    const resolvedPermission = access.isOwner
-      ? 'owner'
-      : (access.isAdmin ? 'admin' : (access.sharePermission || (p.isPublic === 1 ? 'view' : 'none')));
+    });
 
     res.json({
       ...p,
       isPublic: p.isPublic === 1,
       isOwner: access.isOwner,
       canEdit: access.canEdit,
-      permission: resolvedPermission,
+      permission: access.isOwner ? 'owner' : (access.sharePermission || 'none'),
       coverImageUrl: p.coverPath ? `/api/playlists/${p.id}/cover` : null,
       songs: formattedSongs,
     });
@@ -344,12 +335,11 @@ router.get('/:id/cover', async (req: AuthenticatedRequest, res) => {
       return res.status(404).json({ error: 'No cover image found for this playlist' });
     }
 
-    const dataDir = resolveDataDir();
+    const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.resolve(process.cwd(), 'data');
     const safeFilename = path.basename(p.coverPath);
     const filePath = path.join(dataDir, 'playlist_covers', safeFilename);
 
-    const exists = await fs.promises.access(filePath).then(() => true, () => false);
-    if (!exists) {
+    if (!fs.existsSync(filePath)) {
       return res.status(404).json({ error: 'Cover image file not found on disk' });
     }
 
@@ -432,40 +422,52 @@ router.post('/:id/cover', express.raw({ type: ['image/*', 'application/octet-str
 
     let isValidImage = false;
     let ext = '.jpg';
-    if (imageBuffer.length >= 3 && imageBuffer[0] === 0xFF && imageBuffer[1] === 0xD8 && imageBuffer[2] === 0xFF) {
+    if (imageBuffer[0] === 0xFF && imageBuffer[1] === 0xD8 && imageBuffer[2] === 0xFF) {
       isValidImage = true;
       ext = '.jpg';
       mimeType = 'image/jpeg';
-    } else if (imageBuffer.length >= 4 && imageBuffer[0] === 0x89 && imageBuffer[1] === 0x50 && imageBuffer[2] === 0x4E && imageBuffer[3] === 0x47) {
+    } else if (imageBuffer[0] === 0x89 && imageBuffer[1] === 0x50 && imageBuffer[2] === 0x4E && imageBuffer[3] === 0x47) {
       isValidImage = true;
       ext = '.png';
       mimeType = 'image/png';
-    } else if (imageBuffer.length >= 12 && imageBuffer[0] === 0x52 && imageBuffer[1] === 0x49 && imageBuffer[2] === 0x46 && imageBuffer[3] === 0x46 && imageBuffer[8] === 0x57 && imageBuffer[9] === 0x45 && imageBuffer[10] === 0x42 && imageBuffer[11] === 0x50) {
+    } else if (imageBuffer[0] === 0x52 && imageBuffer[1] === 0x49 && imageBuffer[2] === 0x46 && imageBuffer[3] === 0x46 && imageBuffer[8] === 0x57 && imageBuffer[9] === 0x45 && imageBuffer[10] === 0x42 && imageBuffer[11] === 0x50) {
       isValidImage = true;
       ext = '.webp';
       mimeType = 'image/webp';
-    } else if (imageBuffer.length >= 3 && imageBuffer[0] === 0x47 && imageBuffer[1] === 0x49 && imageBuffer[2] === 0x46) {
+    } else if (imageBuffer[0] === 0x47 && imageBuffer[1] === 0x49 && imageBuffer[2] === 0x46) {
       isValidImage = true;
       ext = '.gif';
       mimeType = 'image/gif';
+    } else {
+      if (contentType.includes('image/')) {
+        isValidImage = true;
+        if (contentType.includes('png')) ext = '.png';
+        else if (contentType.includes('webp')) ext = '.webp';
+        else if (contentType.includes('gif')) ext = '.gif';
+        else ext = '.jpg';
+      }
     }
 
     if (!isValidImage) {
       return res.status(400).json({ error: 'Invalid or unsupported image format. Supported formats: JPEG, PNG, WebP, GIF.' });
     }
 
-    const dataDir = resolveDataDir();
+    const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.resolve(process.cwd(), 'data');
     const coversDir = path.join(dataDir, 'playlist_covers');
-    await fs.promises.mkdir(coversDir, { recursive: true });
+    if (!fs.existsSync(coversDir)) {
+      fs.mkdirSync(coversDir, { recursive: true });
+    }
 
     if (p.coverPath) {
       const oldPath = path.join(dataDir, 'playlist_covers', path.basename(p.coverPath));
-      await fs.promises.unlink(oldPath).catch(() => {});
+      if (fs.existsSync(oldPath)) {
+        try { fs.unlinkSync(oldPath); } catch (e) {}
+      }
     }
 
     const filename = `playlist_${id}_${Date.now()}_${Math.random().toString(36).substring(2, 8)}${ext}`;
     const filePath = path.join(coversDir, filename);
-    await fs.promises.writeFile(filePath, imageBuffer);
+    fs.writeFileSync(filePath, imageBuffer);
 
     const now = new Date();
     const updated = await db.update(playlists)
@@ -478,7 +480,7 @@ router.post('/:id/cover', express.raw({ type: ['image/*', 'application/octet-str
       isPublic: updated[0].isPublic === 1,
       isOwner: access.isOwner,
       canEdit: access.canEdit,
-      permission: access.isOwner ? 'owner' : (access.isAdmin ? 'admin' : (access.sharePermission || (updated[0].isPublic === 1 ? 'view' : 'none'))),
+      permission: access.isOwner ? 'owner' : (access.sharePermission || 'none'),
       coverImageUrl: `/api/playlists/${id}/cover`,
     });
   } catch (error) {
@@ -500,10 +502,12 @@ router.delete('/:id/cover', async (req: AuthenticatedRequest, res) => {
       return res.status(403).json({ error: 'Forbidden. Only authorized editors can remove the playlist cover.' });
     }
 
-    const dataDir = resolveDataDir();
+    const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.resolve(process.cwd(), 'data');
     if (p.coverPath) {
       const filePath = path.join(dataDir, 'playlist_covers', path.basename(p.coverPath));
-      await fs.promises.unlink(filePath).catch(() => {});
+      if (fs.existsSync(filePath)) {
+        try { fs.unlinkSync(filePath); } catch (e) {}
+      }
     }
 
     const now = new Date();
@@ -517,7 +521,7 @@ router.delete('/:id/cover', async (req: AuthenticatedRequest, res) => {
       isPublic: updated[0].isPublic === 1,
       isOwner: access.isOwner,
       canEdit: access.canEdit,
-      permission: access.isOwner ? 'owner' : (access.isAdmin ? 'admin' : (access.sharePermission || (updated[0].isPublic === 1 ? 'view' : 'none'))),
+      permission: access.isOwner ? 'owner' : (access.sharePermission || 'none'),
       coverImageUrl: null,
     });
   } catch (error) {
@@ -623,16 +627,15 @@ router.post('/:id/duplicate', async (req: AuthenticatedRequest, res) => {
 
     // If original has cover, duplicate cover file
     let newCoverFilename: string | null = null;
-    const dataDir = resolveDataDir();
+    const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.resolve(process.cwd(), 'data');
     if (p.coverPath) {
       const oldCoverFile = path.join(dataDir, 'playlist_covers', path.basename(p.coverPath));
-      const coverExists = await fs.promises.access(oldCoverFile).then(() => true, () => false);
-      if (coverExists) {
+      if (fs.existsSync(oldCoverFile)) {
         const ext = path.extname(p.coverPath);
         newCoverFilename = `playlist_copy_${Date.now()}_${Math.random().toString(36).substring(2, 8)}${ext}`;
         const newCoverFile = path.join(dataDir, 'playlist_covers', newCoverFilename);
         try {
-          await fs.promises.copyFile(oldCoverFile, newCoverFile);
+          fs.copyFileSync(oldCoverFile, newCoverFile);
         } catch (e) {
           newCoverFilename = null;
         }
@@ -651,20 +654,20 @@ router.post('/:id/duplicate', async (req: AuthenticatedRequest, res) => {
 
     const newPlaylistId = created[0].id;
 
-    // Copy songs in one batch insert
+    // Copy songs
     const originalSongs = await db.select().from(playlistSongs)
       .where(eq(playlistSongs.playlistId, id))
       .orderBy(asc(playlistSongs.position), asc(playlistSongs.addedAt));
 
     if (originalSongs.length > 0) {
-      await db.insert(playlistSongs).values(
-        originalSongs.map(s => ({
+      for (const s of originalSongs) {
+        await db.insert(playlistSongs).values({
           playlistId: newPlaylistId,
           songId: s.songId,
           position: s.position,
           addedAt: now,
-        }))
-      );
+        });
+      }
     }
 
     res.status(201).json({
@@ -740,10 +743,12 @@ router.delete('/:id', async (req: AuthenticatedRequest, res) => {
       return res.status(403).json({ error: 'Forbidden. Only the owner can delete this playlist.' });
     }
 
-    const dataDir = resolveDataDir();
+    const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.resolve(process.cwd(), 'data');
     if (playlist.coverPath) {
       const coverFilePath = path.join(dataDir, 'playlist_covers', path.basename(playlist.coverPath));
-      await fs.promises.unlink(coverFilePath).catch(() => {});
+      if (fs.existsSync(coverFilePath)) {
+        try { fs.unlinkSync(coverFilePath); } catch (e) {}
+      }
     }
 
     await db.delete(playlistShares).where(eq(playlistShares.playlistId, id));

@@ -5,10 +5,15 @@ import { db } from '../db/index.js';
 import { users } from '../db/schema.js';
 import { eq } from 'drizzle-orm';
 import { requireAuth, AuthenticatedRequest } from '../middleware/auth.js';
-import { getAuthCookieOptions, getJwtSecret } from '../lib/auth-config.js';
 
 const router = Router();
-const debugAuth = process.env.DEBUG_AUTH === '1';
+const isTestEnv = process.env.NODE_ENV === 'test' || Boolean(process.env.DATA_DIR?.includes('test'));
+const DETERMINISTIC_TEST_JWT_SECRET = 'yimly_deterministic_test_jwt_secret_ci_only_32_bytes_safe';
+const JWT_SECRET = process.env.JWT_SECRET || (isTestEnv ? DETERMINISTIC_TEST_JWT_SECRET : undefined);
+if (!JWT_SECRET) {
+  throw new Error('JWT_SECRET must be set in environment variables');
+}
+
 
 router.post('/login', async (req, res) => {
   try {
@@ -26,20 +31,23 @@ router.post('/login', async (req, res) => {
     const isMatch = await bcrypt.compare(password, user.password);
 
     if (!isMatch) {
-      if (debugAuth) {
-        console.log(`[LOGIN REQUEST] authentication failure: invalid password for user ${username}`);
-      }
+      console.log(`[LOGIN REQUEST] authentication failure: invalid password for user ${username}`);
       return res.status(401).json({ error: 'Invalid credentials' });
     }
 
-    const token = jwt.sign({ id: user.id, username: user.username, role: user.role }, getJwtSecret(), { expiresIn: '7d' });
+    console.log(`[LOGIN REQUEST] authentication success for user ${username}`);
 
-    const cookieOptions = getAuthCookieOptions(req, 7 * 24 * 60 * 60 * 1000);
-    res.cookie('yimly_token', token, cookieOptions);
+    const token = jwt.sign({ id: user.id, username: user.username, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
 
-    if (debugAuth) {
-      console.log(`[LOGIN REQUEST] authentication success for user ${username} (secure=${cookieOptions.secure}, sameSite=${cookieOptions.sameSite})`);
-    }
+    res.cookie('yimly_token', token, {
+      httpOnly: true,
+      secure: true, // Always true for AI Studio iframe
+      sameSite: 'none', // Needed for iframe
+      partitioned: true, // Needed for Chrome third-party cookie blocking
+      maxAge: 7 * 24 * 60 * 60 * 1000 // 7 days
+    } as any);
+
+    console.log(`[LOGIN REQUEST] cookie/session creation: yimly_token cookie set with secure=true, sameSite=none, Partitioned`);
 
     res.json({
       message: 'Logged in successfully',
@@ -57,7 +65,12 @@ router.post('/login', async (req, res) => {
 });
 
 router.post('/logout', (req, res) => {
-  res.clearCookie('yimly_token', getAuthCookieOptions(req));
+  res.clearCookie('yimly_token', {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none',
+    partitioned: true
+  } as any);
   res.json({ message: 'Logged out successfully' });
 });
 

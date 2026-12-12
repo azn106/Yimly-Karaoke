@@ -67,7 +67,6 @@ class LibraryWatcherManager {
               console.error(`[LibraryWatcher] Polling error on library ${state.libraryId}:`, err);
             });
           }, this.pollIntervalMs);
-          state.pollTimer.unref?.();
         }
       }
     }
@@ -160,7 +159,6 @@ class LibraryWatcherManager {
         console.error(`[LibraryWatcher] Polling error on library ${state.libraryId}:`, err);
       });
     }, this.pollIntervalMs);
-    state.pollTimer.unref?.();
   }
 
   /**
@@ -253,15 +251,8 @@ class LibraryWatcherManager {
         }
       }
 
-      // Check lyrics in DB whose files no longer exist on disk (scoped to this library)
-      const dbLyrics = await db.select({
-        id: lyrics.id,
-        lrcPath: lyrics.lrcPath,
-        elrcPath: lyrics.elrcPath,
-      })
-        .from(lyrics)
-        .innerJoin(songs, eq(lyrics.songId, songs.id))
-        .where(eq(songs.libraryId, state.libraryId));
+      // Check lyrics in DB whose files no longer exist on disk
+      const dbLyrics = await db.select().from(lyrics);
       for (const lyr of dbLyrics) {
         if (lyr.lrcPath && lyr.lrcPath.trim().length > 0 && !fsSync.existsSync(lyr.lrcPath)) {
           console.log(`[LibraryWatcher] Detected lyrics deletion (startup reconciliation): ${lyr.lrcPath}`);
