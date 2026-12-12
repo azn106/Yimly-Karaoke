@@ -1,21 +1,32 @@
 # Dependencies and build output
+node_modules
 node_modules/
+dist
 dist/
+build
 build/
+coverage
 coverage/
 
 # Local application data, databases, and media collections
+data
 data/
+media
 media/
+backups
 backups/
+screenshots
 screenshots/
+sample
 sample/
 *.db
 *.sqlite
 *.sqlite3
 
 # Version control and IDE files
+.git
 .git/
+.github
 .github/
 .DS_Store
 *.log
