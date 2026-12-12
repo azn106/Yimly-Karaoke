@@ -155,6 +155,12 @@ function matchesYouTubeArtistToChannel(artist: string, channel: string): boolean
   return Boolean(normalizedArtist && normalizedChannel && normalizedArtist === normalizedChannel);
 }
 
+export function buildYtDlpMetadataArgs(url: string, isPlaylist: boolean): string[] {
+  return isPlaylist
+    ? ['--ignore-errors', '--dump-json', '--js-runtimes', 'node', url]
+    : ['--dump-json', '--js-runtimes', 'node', url];
+}
+
 export async function resolveUrlOrQuery(urlOrQuery: string, requestedOffset = 0): Promise<any> {
   const offset = Math.max(0, Math.min(200, Math.floor(Number(requestedOffset) || 0)));
   const trimmed = urlOrQuery.trim();
@@ -179,15 +185,7 @@ export async function resolveUrlOrQuery(urlOrQuery: string, requestedOffset = 0)
       const canonicalTargetUrl = ytVal.canonicalUrl;
 
       if (isPlaylist) {
-        const { stdout } = await execFilePromise(ytDlpPath, [
-          '--ignore-errors',
-          '--dump-json',
-          '--js-runtimes',
-          'node',
-          '--extractor-args',
-          'youtube:player_client=android,web',
-          canonicalTargetUrl,
-        ]);
+        const { stdout } = await execFilePromise(ytDlpPath, buildYtDlpMetadataArgs(canonicalTargetUrl, true));
 
         const lines = stdout.trim().split('\n').filter(Boolean);
         const tracks = lines.map((line, idx) => {
@@ -226,14 +224,7 @@ export async function resolveUrlOrQuery(urlOrQuery: string, requestedOffset = 0)
           tracks,
         };
       } else {
-        const { stdout } = await execFilePromise(ytDlpPath, [
-          '--dump-json',
-          '--js-runtimes',
-          'node',
-          '--extractor-args',
-          'youtube:player_client=android,web',
-          canonicalTargetUrl,
-        ]);
+        const { stdout } = await execFilePromise(ytDlpPath, buildYtDlpMetadataArgs(canonicalTargetUrl, false));
 
         const parsed = JSON.parse(stdout);
         const rawTitle = typeof parsed.track === 'string' ? parsed.track.trim() : '';

@@ -31,29 +31,35 @@ router.post('/', async (req, res) => {
     return res.status(503).json({ error: databaseErrorMessage || 'Database corruption detected. Manual recovery required.' });
   }
   try {
-    const adminExists = await db.select().from(users).where(eq(users.role, 'administrator')).limit(1);
-    if (adminExists.length > 0) {
-      return res.status(403).json({ error: 'Setup has already been completed' });
-    }
-
     const parsed = setupSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'Invalid input', details: parsed.error.issues });
     }
 
     const { username, password } = parsed.data;
-
     const hashedPassword = await bcrypt.hash(password, 10);
 
-    const newUser = await db.insert(users).values({
-      username,
-      password: hashedPassword,
-      role: 'administrator',
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    }).returning({ id: users.id, username: users.username, role: users.role });
+    const newUser = await db.transaction(async (tx) => {
+      const adminExists = await tx.select({ id: users.id }).from(users).where(eq(users.role, 'administrator')).limit(1);
+      if (adminExists.length > 0) {
+        return null;
+      }
 
-    res.json({ message: 'Setup completed successfully', user: newUser[0] });
+      const inserted = await tx.insert(users).values({
+        username,
+        password: hashedPassword,
+        role: 'administrator',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }).returning({ id: users.id, username: users.username, role: users.role });
+      return inserted[0];
+    });
+
+    if (!newUser) {
+      return res.status(403).json({ error: 'Setup has already been completed' });
+    }
+
+    res.json({ message: 'Setup completed successfully', user: newUser });
   } catch (error) {
     console.error('Setup error:', error);
     res.status(500).json({ error: 'Failed to complete setup' });

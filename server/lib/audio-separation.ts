@@ -5,6 +5,7 @@ import * as mm from 'music-metadata';
 import { demucsWorkerManager } from './demucs-worker.js';
 import { getSettings } from '../karaoke-sync-config.js';
 import { isPreviewMode, templateSongPath } from './preview-mode.js';
+import { resolveTmpDownloadsDir } from './paths.js';
 
 export interface SeparationResult {
   ok: boolean;
@@ -17,10 +18,12 @@ export interface SeparationResult {
  * Verifies that a file exists, is non-trivial in size, and actually contains MP3 audio.
  */
 export async function verifyValidMp3File(filePath: string): Promise<void> {
-  if (!fs.existsSync(filePath)) {
+  let stats: fs.Stats;
+  try {
+    stats = await fs.promises.stat(filePath);
+  } catch {
     throw new Error(`Instrumental MP3 file does not exist: ${filePath}`);
   }
-  const stats = fs.statSync(filePath);
   if (stats.size <= 1024) {
     throw new Error(`Instrumental MP3 file is empty or too small (${stats.size} bytes): ${filePath}`);
   }
@@ -39,17 +42,17 @@ export async function verifyValidMp3File(filePath: string): Promise<void> {
 
   if (!isMp3) {
     // Inspect leading bytes for ID3v2 header or MPEG audio frame sync (0xFF 0xE0..0xFF)
-    const fd = fs.openSync(filePath, 'r');
+    const handle = await fs.promises.open(filePath, 'r');
     try {
       const buf = Buffer.alloc(16);
-      const bytesRead = fs.readSync(fd, buf, 0, 16, 0);
+      const { bytesRead } = await handle.read(buf, 0, 16, 0);
       if (bytesRead >= 3 && buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) {
         isMp3 = true; // ID3v2 tag
       } else if (bytesRead >= 2 && buf[0] === 0xFF && (buf[1] & 0xE0) === 0xE0) {
         isMp3 = true; // Raw MPEG frame sync
       }
     } finally {
-      fs.closeSync(fd);
+      await handle.close();
     }
   }
 
@@ -136,10 +139,7 @@ export interface SeparationOptions {
 }
 
 function getDataTempRoot(): string {
-  const base = process.env.DATA_DIR
-    ? path.resolve(process.env.DATA_DIR)
-    : path.join(process.cwd(), 'data');
-  return path.join(base, 'tmp_downloads');
+  return resolveTmpDownloadsDir();
 }
 
 function buildInstrumentalMetadataArgs(tags: InstrumentalMetadataTags): string[] {
@@ -187,15 +187,11 @@ export async function createInstrumentalWithFFmpeg(
   const tempOutputPath = `${outputPath}.tmp.${Date.now()}_${Math.random().toString(36).substring(2, 7)}.mp3`;
 
   const cleanupTemp = () => {
-    try {
-      if (fs.existsSync(tempOutputPath)) fs.unlinkSync(tempOutputPath);
-    } catch {}
+    void fs.promises.unlink(tempOutputPath).catch(() => {});
   };
 
   const outDir = path.dirname(outputPath);
-  if (!fs.existsSync(outDir)) {
-    fs.mkdirSync(outDir, { recursive: true });
-  }
+  await fs.promises.mkdir(outDir, { recursive: true });
 
   const metadataArgs = buildInstrumentalMetadataArgs(tags);
 
@@ -236,15 +232,15 @@ export async function createInstrumentalWithFFmpeg(
     child.on('close', async (code) => {
       clearTimeout(watchdog);
       if (timedOut) return;
-      if (code === 0 && fs.existsSync(tempOutputPath)) {
+      if (code === 0) {
         try {
           await verifyValidMp3File(tempOutputPath);
-          fs.renameSync(tempOutputPath, outputPath);
+          await fs.promises.rename(tempOutputPath, outputPath);
           resolve();
           return;
         } catch {}
       }
-      cleanupTemp();
+      await fs.promises.unlink(tempOutputPath).catch(() => {});
 
       // Fallback simple conversion without original artwork/video stream if mux failed
       const fbArgs = [
@@ -271,19 +267,19 @@ export async function createInstrumentalWithFFmpeg(
       fbChild.on('close', async (fbCode) => {
         clearTimeout(fbWatchdog);
         if (fbTimedOut) return;
-        if (fbCode === 0 && fs.existsSync(tempOutputPath)) {
+        if (fbCode === 0) {
           try {
             await verifyValidMp3File(tempOutputPath);
-            fs.renameSync(tempOutputPath, outputPath);
+            await fs.promises.rename(tempOutputPath, outputPath);
             resolve();
             return;
           } catch (valErr: any) {
-            cleanupTemp();
+            await fs.promises.unlink(tempOutputPath).catch(() => {});
             reject(new Error(`FFmpeg instrumental fallback output failed MP3 verification: ${valErr?.message || valErr}`));
             return;
           }
         }
-        cleanupTemp();
+        await fs.promises.unlink(tempOutputPath).catch(() => {});
         reject(new Error(`FFmpeg instrumental encoding failed with code ${fbCode}: ${fbStderr || stderr}`));
       });
       fbChild.on('error', (e) => {
@@ -334,20 +330,18 @@ export async function separateAndCreateInstrumental(
   }
 
   const targetDir = path.dirname(targetInstrumentalPath);
-  if (!fs.existsSync(targetDir)) {
-    fs.mkdirSync(targetDir, { recursive: true });
-  }
+  await fs.promises.mkdir(targetDir, { recursive: true });
 
   // 2. Preview simulation
   if (isPreviewMode) {
-    fs.copyFileSync(templateSongPath, targetInstrumentalPath);
+    await fs.promises.copyFile(templateSongPath, targetInstrumentalPath);
     await verifyValidMp3File(targetInstrumentalPath);
     console.log(`[PREVIEW] Simulated audio separation: Copied ${templateSongPath} to ${targetInstrumentalPath}`);
     return { ok: true, instrumentalPath: targetInstrumentalPath };
   }
 
   const jobTempDir = path.join(getDataTempRoot(), `demucs_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`);
-  fs.mkdirSync(jobTempDir, { recursive: true });
+  await fs.promises.mkdir(jobTempDir, { recursive: true });
 
   const reqFile = path.join(jobTempDir, 'split_request.json');
   const statusFile = path.join(jobTempDir, 'split_status.json');
@@ -363,7 +357,7 @@ export async function separateAndCreateInstrumental(
     use_gpu: true,
   };
 
-  fs.writeFileSync(reqFile, JSON.stringify(splitReq), 'utf-8');
+  await fs.promises.writeFile(reqFile, JSON.stringify(splitReq), 'utf-8');
 
   try {
     if (onProgress) onProgress(15, 'Waiting for Demucs GPU separation queue...');
@@ -396,7 +390,9 @@ export async function separateAndCreateInstrumental(
     const htdemucsOutDir = path.join(jobTempDir, 'htdemucs', baseAudioName);
     const noVocalsStem = path.join(htdemucsOutDir, 'no_vocals.wav');
 
-    if (!fs.existsSync(noVocalsStem)) {
+    try {
+      await fs.promises.access(noVocalsStem);
+    } catch {
       throw new Error(`Demucs finished but no_vocals.wav was not found at ${noVocalsStem}`);
     }
 
@@ -411,17 +407,9 @@ export async function separateAndCreateInstrumental(
     return { ok: true, instrumentalPath: targetInstrumentalPath, cudaDevice };
   } catch (err: any) {
     console.error('[Demucs] Separation error:', err);
-    try {
-      if (fs.existsSync(targetInstrumentalPath)) {
-        fs.unlinkSync(targetInstrumentalPath);
-      }
-    } catch {}
+    await fs.promises.unlink(targetInstrumentalPath).catch(() => {});
     return { ok: false, error: err.message };
   } finally {
-    try {
-      if (fs.existsSync(jobTempDir)) {
-        await fs.promises.rm(jobTempDir, { recursive: true, force: true });
-      }
-    } catch {}
+    await fs.promises.rm(jobTempDir, { recursive: true, force: true }).catch(() => {});
   }
 }

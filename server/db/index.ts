@@ -7,10 +7,11 @@ import { migrate } from 'drizzle-orm/libsql/migrator';
 import { eq } from 'drizzle-orm';
 
 import { isPreviewMode, previewDataDir, ensurePreviewDirectories } from '../lib/preview-mode.js';
+import { resolveDataDir } from '../lib/paths.js';
 
 ensurePreviewDirectories();
 // Ensure data directory and artwork directory exist
-const dataDir = isPreviewMode ? previewDataDir! : (process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.resolve(process.cwd(), 'data'));
+const dataDir = resolveDataDir();
 if (!fs.existsSync(dataDir)) {
   fs.mkdirSync(dataDir, { recursive: true });
 }
@@ -40,7 +41,7 @@ export let databaseErrorMessage: string | null = null;
 
 // Run migrations on startup and check for corruption
 export async function setupDatabase(migrationsFolderOverride?: string) {
-  const currentDataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.resolve(process.cwd(), 'data');
+  const currentDataDir = resolveDataDir();
   if (!fs.existsSync(currentDataDir)) {
     fs.mkdirSync(currentDataDir, { recursive: true });
   }
@@ -125,25 +126,25 @@ export async function setupDatabase(migrationsFolderOverride?: string) {
     return;
   }
 
-  // Check and recover from any partially completed table rebuilds (__new_<table>)
+  // Check and recover from any partially completed table rebuilds (__new_<table> or legacy <table>_new)
   const rebuildTables = ['albums', 'controllers', 'lyrics', 'queue_items', 'sessions', 'songs'];
   for (const table of rebuildTables) {
-    try {
-      const resNew = await sqlite.execute(`SELECT name FROM sqlite_master WHERE type='table' AND name='__new_${table}';`);
-      const resOrig = await sqlite.execute(`SELECT name FROM sqlite_master WHERE type='table' AND name='${table}';`);
-      const hasNew = Boolean(resNew.rows && resNew.rows.length > 0);
-      const hasOrig = Boolean(resOrig.rows && resOrig.rows.length > 0);
-      if (hasNew && !hasOrig) {
-        // Original table was dropped before rename could complete; recover by completing the rename
-        console.warn(`[Recovery] Recovering interrupted rebuild: renaming __new_${table} to ${table}`);
-        await sqlite.execute(`ALTER TABLE __new_${table} RENAME TO ${table};`);
-      } else if (hasNew && hasOrig) {
-        // Staging table left behind while original remains intact; remove incomplete staging table
-        console.warn(`[Recovery] Cleaning up incomplete staging table: __new_${table}`);
-        await sqlite.execute(`DROP TABLE __new_${table};`);
+    for (const stagingName of [`__new_${table}`, `${table}_new`]) {
+      try {
+        const resNew = await sqlite.execute(`SELECT name FROM sqlite_master WHERE type='table' AND name='${stagingName}';`);
+        const resOrig = await sqlite.execute(`SELECT name FROM sqlite_master WHERE type='table' AND name='${table}';`);
+        const hasNew = Boolean(resNew.rows && resNew.rows.length > 0);
+        const hasOrig = Boolean(resOrig.rows && resOrig.rows.length > 0);
+        if (hasNew && !hasOrig) {
+          console.warn(`[Recovery] Recovering interrupted rebuild: renaming ${stagingName} to ${table}`);
+          await sqlite.execute(`ALTER TABLE ${stagingName} RENAME TO ${table};`);
+        } else if (hasNew && hasOrig) {
+          console.warn(`[Recovery] Cleaning up incomplete staging table: ${stagingName}`);
+          await sqlite.execute(`DROP TABLE ${stagingName};`);
+        }
+      } catch (cleanupErr) {
+        console.warn(`[Recovery] Notice during table rebuild recovery for ${stagingName}:`, cleanupErr);
       }
-    } catch (cleanupErr) {
-      console.warn(`[Recovery] Notice during table rebuild recovery for ${table}:`, cleanupErr);
     }
   }
 
@@ -243,29 +244,40 @@ export async function setupDatabase(migrationsFolderOverride?: string) {
     const userIdCol = tableInfo.rows?.find((r: any) => r.name === 'user_id');
     if (userIdCol && userIdCol.notnull === 1) {
       await sqlite.execute('PRAGMA foreign_keys=OFF;');
-      await sqlite.execute(`
-        CREATE TABLE IF NOT EXISTS queue_items_new (
-          id integer PRIMARY KEY AUTOINCREMENT NOT NULL,
-          session_id text NOT NULL,
-          song_id integer NOT NULL,
-          user_id integer,
-          guest_name text,
-          added_at integer NOT NULL,
-          position integer NOT NULL,
-          status text DEFAULT 'pending' NOT NULL,
-          FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE,
-          FOREIGN KEY (song_id) REFERENCES songs(id) ON DELETE CASCADE,
-          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
-        );
-      `);
-      await sqlite.execute(`
-        INSERT INTO queue_items_new (id, session_id, song_id, user_id, guest_name, added_at, position, status)
-        SELECT id, session_id, song_id, user_id, guest_name, added_at, position, status FROM queue_items;
-      `);
-      await sqlite.execute('DROP TABLE queue_items;');
-      await sqlite.execute('ALTER TABLE queue_items_new RENAME TO queue_items;');
-      await sqlite.execute('PRAGMA foreign_keys=ON;');
-      console.log('Migrated queue_items.user_id to be nullable for guests.');
+      try {
+        await sqlite.execute('BEGIN IMMEDIATE;');
+        try {
+          await sqlite.execute('DROP TABLE IF EXISTS __new_queue_items;');
+          await sqlite.execute(`
+            CREATE TABLE __new_queue_items (
+              id integer PRIMARY KEY AUTOINCREMENT NOT NULL,
+              session_id text NOT NULL,
+              song_id integer NOT NULL,
+              user_id integer,
+              guest_name text,
+              added_at integer NOT NULL,
+              position integer NOT NULL,
+              status text DEFAULT 'pending' NOT NULL,
+              FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE,
+              FOREIGN KEY (song_id) REFERENCES songs(id) ON DELETE CASCADE,
+              FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+            );
+          `);
+          await sqlite.execute(`
+            INSERT INTO __new_queue_items (id, session_id, song_id, user_id, guest_name, added_at, position, status)
+            SELECT id, session_id, song_id, user_id, guest_name, added_at, position, status FROM queue_items;
+          `);
+          await sqlite.execute('DROP TABLE queue_items;');
+          await sqlite.execute('ALTER TABLE __new_queue_items RENAME TO queue_items;');
+          await sqlite.execute('COMMIT;');
+          console.log('Migrated queue_items.user_id to be nullable for guests.');
+        } catch (txErr) {
+          await sqlite.execute('ROLLBACK;').catch(() => {});
+          throw txErr;
+        }
+      } finally {
+        await sqlite.execute('PRAGMA foreign_keys=ON;').catch(() => {});
+      }
     }
   } catch (e) {
     console.error('Failed to ensure nullable queue_items.user_id:', e);
@@ -279,40 +291,51 @@ export async function setupDatabase(migrationsFolderOverride?: string) {
     
     if ((songIdCol && songIdCol.notnull === 1) || !hasTempTitle) {
       await sqlite.execute('PRAGMA foreign_keys=OFF;');
-      await sqlite.execute(`
-        CREATE TABLE IF NOT EXISTS queue_items_new (
-          id integer PRIMARY KEY AUTOINCREMENT NOT NULL,
-          session_id text NOT NULL,
-          song_id integer,
-          user_id integer,
-          guest_name text,
-          added_at integer NOT NULL,
-          position integer NOT NULL,
-          status text DEFAULT 'pending' NOT NULL,
-          temp_title text,
-          temp_artist text,
-          temp_artwork_url text,
-          download_job_id text,
-          download_track_id text,
-          download_status text,
-          FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE,
-          FOREIGN KEY (song_id) REFERENCES songs(id) ON DELETE CASCADE,
-          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
-        );
-      `);
-      
-      const hasGuestName = tableInfo.rows?.some((r: any) => r.name === 'guest_name');
-      const insertCols = `id, session_id, song_id, user_id, ${hasGuestName ? 'guest_name, ' : ''}added_at, position, status`;
-      const selectCols = `id, session_id, song_id, user_id, ${hasGuestName ? 'guest_name, ' : ''}added_at, position, status`;
-      
-      await sqlite.execute(`
-        INSERT INTO queue_items_new (${insertCols})
-        SELECT ${selectCols} FROM queue_items;
-      `);
-      await sqlite.execute('DROP TABLE queue_items;');
-      await sqlite.execute('ALTER TABLE queue_items_new RENAME TO queue_items;');
-      await sqlite.execute('PRAGMA foreign_keys=ON;');
-      console.log('Migrated queue_items.song_id to be nullable and added temp/download columns.');
+      try {
+        await sqlite.execute('BEGIN IMMEDIATE;');
+        try {
+          await sqlite.execute('DROP TABLE IF EXISTS __new_queue_items;');
+          await sqlite.execute(`
+            CREATE TABLE __new_queue_items (
+              id integer PRIMARY KEY AUTOINCREMENT NOT NULL,
+              session_id text NOT NULL,
+              song_id integer,
+              user_id integer,
+              guest_name text,
+              added_at integer NOT NULL,
+              position integer NOT NULL,
+              status text DEFAULT 'pending' NOT NULL,
+              temp_title text,
+              temp_artist text,
+              temp_artwork_url text,
+              download_job_id text,
+              download_track_id text,
+              download_status text,
+              FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE,
+              FOREIGN KEY (song_id) REFERENCES songs(id) ON DELETE CASCADE,
+              FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+            );
+          `);
+          
+          const hasGuestName = tableInfo.rows?.some((r: any) => r.name === 'guest_name');
+          const insertCols = `id, session_id, song_id, user_id, ${hasGuestName ? 'guest_name, ' : ''}added_at, position, status`;
+          const selectCols = `id, session_id, song_id, user_id, ${hasGuestName ? 'guest_name, ' : ''}added_at, position, status`;
+          
+          await sqlite.execute(`
+            INSERT INTO __new_queue_items (${insertCols})
+            SELECT ${selectCols} FROM queue_items;
+          `);
+          await sqlite.execute('DROP TABLE queue_items;');
+          await sqlite.execute('ALTER TABLE __new_queue_items RENAME TO queue_items;');
+          await sqlite.execute('COMMIT;');
+          console.log('Migrated queue_items.song_id to be nullable and added temp/download columns.');
+        } catch (txErr) {
+          await sqlite.execute('ROLLBACK;').catch(() => {});
+          throw txErr;
+        }
+      } finally {
+        await sqlite.execute('PRAGMA foreign_keys=ON;').catch(() => {});
+      }
     }
   } catch (e) {
     console.error('Failed to ensure nullable queue_items.song_id and download columns:', e);
@@ -324,40 +347,51 @@ export async function setupDatabase(migrationsFolderOverride?: string) {
     const mainAudioCol = songTableInfo.rows?.find((r: any) => r.name === 'main_audio_path');
     if (mainAudioCol && mainAudioCol.notnull === 1) {
       await sqlite.execute('PRAGMA foreign_keys=OFF;');
-      await sqlite.execute(`
-        CREATE TABLE IF NOT EXISTS songs_new (
-          id integer PRIMARY KEY AUTOINCREMENT NOT NULL,
-          library_id integer NOT NULL,
-          artist_id integer NOT NULL,
-          album_id integer,
-          title text NOT NULL,
-          main_audio_path text,
-          instrumental_audio_path text,
-          duration integer,
-          track_number integer,
-          disc_number integer,
-          genre text,
-          year integer,
-          variant text DEFAULT 'original' NOT NULL,
-          file_size integer,
-          format text,
-          artwork_path text,
-          lrc_offset integer DEFAULT 0,
-          elrc_offset integer DEFAULT 0,
-          lyric_offset integer DEFAULT 0,
-          FOREIGN KEY (library_id) REFERENCES libraries(id) ON DELETE CASCADE,
-          FOREIGN KEY (artist_id) REFERENCES artists(id) ON DELETE CASCADE,
-          FOREIGN KEY (album_id) REFERENCES albums(id) ON DELETE SET NULL
-        );
-      `);
-      await sqlite.execute(`
-        INSERT INTO songs_new (id, library_id, artist_id, album_id, title, main_audio_path, instrumental_audio_path, duration, track_number, disc_number, genre, year, variant, file_size, format, artwork_path, lrc_offset, elrc_offset, lyric_offset)
-        SELECT id, library_id, artist_id, album_id, title, main_audio_path, instrumental_audio_path, duration, track_number, disc_number, genre, year, variant, file_size, format, artwork_path, lrc_offset, elrc_offset, lyric_offset FROM songs;
-      `);
-      await sqlite.execute('DROP TABLE songs;');
-      await sqlite.execute('ALTER TABLE songs_new RENAME TO songs;');
-      await sqlite.execute('PRAGMA foreign_keys=ON;');
-      console.log('Migrated songs.main_audio_path to be nullable.');
+      try {
+        await sqlite.execute('BEGIN IMMEDIATE;');
+        try {
+          await sqlite.execute('DROP TABLE IF EXISTS __new_songs;');
+          await sqlite.execute(`
+            CREATE TABLE __new_songs (
+              id integer PRIMARY KEY AUTOINCREMENT NOT NULL,
+              library_id integer NOT NULL,
+              artist_id integer NOT NULL,
+              album_id integer,
+              title text NOT NULL,
+              main_audio_path text,
+              instrumental_audio_path text,
+              duration integer,
+              track_number integer,
+              disc_number integer,
+              genre text,
+              year integer,
+              variant text DEFAULT 'original' NOT NULL,
+              file_size integer,
+              format text,
+              artwork_path text,
+              lrc_offset integer DEFAULT 0,
+              elrc_offset integer DEFAULT 0,
+              lyric_offset integer DEFAULT 0,
+              FOREIGN KEY (library_id) REFERENCES libraries(id) ON DELETE CASCADE,
+              FOREIGN KEY (artist_id) REFERENCES artists(id) ON DELETE CASCADE,
+              FOREIGN KEY (album_id) REFERENCES albums(id) ON DELETE SET NULL
+            );
+          `);
+          await sqlite.execute(`
+            INSERT INTO __new_songs (id, library_id, artist_id, album_id, title, main_audio_path, instrumental_audio_path, duration, track_number, disc_number, genre, year, variant, file_size, format, artwork_path, lrc_offset, elrc_offset, lyric_offset)
+            SELECT id, library_id, artist_id, album_id, title, main_audio_path, instrumental_audio_path, duration, track_number, disc_number, genre, year, variant, file_size, format, artwork_path, lrc_offset, elrc_offset, lyric_offset FROM songs;
+          `);
+          await sqlite.execute('DROP TABLE songs;');
+          await sqlite.execute('ALTER TABLE __new_songs RENAME TO songs;');
+          await sqlite.execute('COMMIT;');
+          console.log('Migrated songs.main_audio_path to be nullable.');
+        } catch (txErr) {
+          await sqlite.execute('ROLLBACK;').catch(() => {});
+          throw txErr;
+        }
+      } finally {
+        await sqlite.execute('PRAGMA foreign_keys=ON;').catch(() => {});
+      }
     }
   } catch (e) {
     console.error('Failed to ensure nullable songs.main_audio_path:', e);

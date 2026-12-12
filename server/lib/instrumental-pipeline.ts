@@ -5,15 +5,14 @@ import * as mm from 'music-metadata';
 import { asc, eq } from 'drizzle-orm';
 import { db } from '../db/index.js';
 import { artists, songArtists, songs } from '../db/schema.js';
+import { resolveDataDir } from './paths.js';
 import { separateAndCreateInstrumental, verifyValidMp3File } from './audio-separation.js';
 import { CanonicalImportMetadata, extractSongMetadata } from './scanner.js';
 
 const activeSongReplacementLocks = new Map<number, string>();
 
 export function getDataTempBaseDir(): string {
-  return process.env.DATA_DIR
-    ? path.resolve(process.env.DATA_DIR)
-    : path.join(process.cwd(), 'data');
+  return resolveDataDir();
 }
 
 export function resolveCanonicalInstrumentalPath(

@@ -193,66 +193,28 @@ export async function cleanupOrphanedRecords(): Promise<{
   deletedArtists: number;
 }> {
   try {
-    // 1. Get all active song IDs and artist IDs
-    const allSongRows = await db.select({ id: songs.id }).from(songs);
-    const activeSongIds = new Set(allSongRows.map(s => s.id));
+    return await db.transaction(async (tx) => {
+      const deletedSaRows = await tx.delete(songArtists)
+        .where(sql`NOT EXISTS (SELECT 1 FROM songs WHERE songs.id = ${songArtists.songId}) OR NOT EXISTS (SELECT 1 FROM artists WHERE artists.id = ${songArtists.artistId})`)
+        .returning({ id: songArtists.id });
 
-    const allArtistRows = await db.select({ id: artists.id }).from(artists);
-    const activeArtistIds = new Set(allArtistRows.map(a => a.id));
+      await tx.delete(lyrics)
+        .where(sql`NOT EXISTS (SELECT 1 FROM songs WHERE songs.id = ${lyrics.songId})`);
 
-    // Delete orphaned song_artists where songId or artistId no longer exist
-    const allSongArtists = await db.select().from(songArtists);
-    for (const sa of allSongArtists) {
-      if (!activeSongIds.has(sa.songId) || !activeArtistIds.has(sa.artistId)) {
-        await db.delete(songArtists).where(eq(songArtists.id, sa.id));
-      }
-    }
+      const deletedAlbumRows = await tx.delete(albums)
+        .where(sql`NOT EXISTS (SELECT 1 FROM songs WHERE songs.album_id = ${albums.id})`)
+        .returning({ id: albums.id });
 
-    // Delete orphaned lyrics where songId no longer exists
-    const allLyrics = await db.select().from(lyrics);
-    for (const lyr of allLyrics) {
-      if (!activeSongIds.has(lyr.songId)) {
-        await db.delete(lyrics).where(eq(lyrics.id, lyr.id));
-      }
-    }
+      const deletedArtistRows = await tx.delete(artists)
+        .where(sql`NOT EXISTS (SELECT 1 FROM songs WHERE songs.artist_id = ${artists.id}) AND NOT EXISTS (SELECT 1 FROM song_artists WHERE song_artists.artist_id = ${artists.id}) AND NOT EXISTS (SELECT 1 FROM albums WHERE albums.artist_id = ${artists.id})`)
+        .returning({ id: artists.id });
 
-    // 2. Find albums with 1+ songs
-    const songsWithAlbum = await db.select({ albumId: songs.albumId }).from(songs).where(isNotNull(songs.albumId));
-    const activeAlbumIdsWithSongs = new Set(songsWithAlbum.map(s => s.albumId!).filter(Boolean));
-
-    // Delete albums that have 0 associated songs
-    const allAlbums = await db.select().from(albums);
-    for (const alb of allAlbums) {
-      if (!activeAlbumIdsWithSongs.has(alb.id)) {
-        await db.delete(albums).where(eq(albums.id, alb.id));
-      }
-    }
-
-    // 3. Find artists associated with remaining albums
-    const remainingAlbums = await db.select({ artistId: albums.artistId }).from(albums);
-    const activeArtistIdsWithAlbums = new Set(remainingAlbums.map(a => a.artistId));
-
-    // Find artists associated with songs (either as primary artist in songs or in song_artists)
-    const songsPrimaryArtist = await db.select({ artistId: songs.artistId }).from(songs);
-    const activeArtistIdsWithSongs = new Set(songsPrimaryArtist.map(s => s.artistId));
-
-    const secondarySongArtists = await db.select({ artistId: songArtists.artistId }).from(songArtists);
-    for (const sa of secondarySongArtists) {
-      activeArtistIdsWithSongs.add(sa.artistId);
-    }
-
-    // Delete artists that have 0 associated songs AND 0 remaining albums
-    for (const art of allArtistRows) {
-      if (!activeArtistIdsWithSongs.has(art.id) && !activeArtistIdsWithAlbums.has(art.id)) {
-        await db.delete(artists).where(eq(artists.id, art.id));
-      }
-    }
-
-    return {
-      deletedSongArtists: 0,
-      deletedAlbums: 0,
-      deletedArtists: 0,
-    };
+      return {
+        deletedSongArtists: deletedSaRows.length,
+        deletedAlbums: deletedAlbumRows.length,
+        deletedArtists: deletedArtistRows.length,
+      };
+    });
   } catch (error) {
     console.error('Error during cleanupOrphanedRecords:', error);
     throw error;

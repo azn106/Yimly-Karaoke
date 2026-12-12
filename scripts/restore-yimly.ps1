@@ -94,6 +94,12 @@ try {
     }
 
     New-Item -ItemType Directory -Force -Path $targetData | Out-Null
+    foreach ($sidecar in @('yimly.db-wal', 'yimly.db-shm')) {
+        $sidecarPath = Join-Path $targetData $sidecar
+        if (Test-Path -LiteralPath $sidecarPath) {
+            Remove-Item -LiteralPath $sidecarPath -Force
+        }
+    }
     Get-ChildItem -Force -LiteralPath $stagedData | Copy-Item -Destination $targetData -Recurse -Force
 
     if (Test-Path -LiteralPath $stagedMedia -PathType Container) {

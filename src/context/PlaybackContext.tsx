@@ -344,8 +344,16 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       setTransientLevel(0);
     };
 
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
     const sampleBass = (timestamp: number) => {
-      if (!analyser || !frequencyData || audio.paused || audio.ended) {
+      if (!analyser || !frequencyData || audio.paused || audio.ended || (typeof document !== 'undefined' && document.hidden)) {
+        if (typeof document !== 'undefined' && document.hidden) {
+          if (animationFrame) cancelAnimationFrame(animationFrame);
+          animationFrame = 0;
+          animationFrameRef.current = 0;
+          return;
+        }
         stopBassSampling();
         return;
       }
@@ -381,6 +389,18 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       setTransientLevel(smoothedTransient);
     };
 
+    const onVisibilityBassSync = () => {
+      if (typeof document === 'undefined') return;
+      if (document.hidden) {
+        if (animationFrame) cancelAnimationFrame(animationFrame);
+        animationFrame = 0;
+        animationFrameRef.current = 0;
+      } else if (analyser && !audio.paused && !audio.ended && !animationFrame) {
+        animationFrame = requestAnimationFrame(sampleBass);
+        animationFrameRef.current = animationFrame;
+      }
+    };
+
     const onTimeUpdate = () => {
       if (leaderTabIdRef.current === tabId) {
         const time = audio.currentTime;
@@ -404,7 +424,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       if (audioContext?.state === 'suspended') {
         audioContext.resume().catch(() => {});
       }
-      if (analyser && !animationFrame) {
+      if (analyser && !animationFrame && (typeof document === 'undefined' || !document.hidden)) {
         animationFrame = requestAnimationFrame(sampleBass);
         animationFrameRef.current = animationFrame;
       }
@@ -439,7 +459,9 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       if (code === 2 && isChangingTrackRef.current && retryCountRef.current < 1 && stateRef.current.currentSong) {
         retryCountRef.current++;
         console.log(`[PlaybackContext] Attempting single network recovery retry for song #${stateRef.current.currentSong.id}...`);
-        setTimeout(() => {
+        if (retryTimer) clearTimeout(retryTimer);
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
           if (audioRef.current && stateRef.current.currentSong && leaderTabIdRef.current === tabId) {
             audioRef.current.src = `/api/songs/${stateRef.current.currentSong.id}/audio`;
             audioRef.current.play().then(() => {
@@ -476,8 +498,15 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     audio.addEventListener('pause', onPause);
     audio.addEventListener('error', onError);
     audio.addEventListener('ended', onEnded);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityBassSync);
+    }
 
     return () => {
+      if (retryTimer) clearTimeout(retryTimer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityBassSync);
+      }
       audio.removeEventListener('timeupdate', onTimeUpdate);
       audio.removeEventListener('loadedmetadata', onLoadedMetadata);
       audio.removeEventListener('play', onPlay);

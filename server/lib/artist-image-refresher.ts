@@ -635,6 +635,47 @@ export function findLocalArtistArtwork(artistDir: string): string | null {
   return null;
 }
 
+export async function findLocalArtistArtworkAsync(artistDir: string): Promise<string | null> {
+  let files: string[];
+  try {
+    const dirStat = await fs.promises.stat(artistDir);
+    if (!dirStat.isDirectory()) return null;
+    files = await fs.promises.readdir(artistDir);
+  } catch {
+    return null;
+  }
+
+  const priorityNames = ['artist.webp', 'artist.jpg', 'artist.jpeg', 'artist.png', 'artist.gif'];
+  for (const targetName of priorityNames) {
+    const matchingFiles = files.filter(f => f.toLowerCase() === targetName);
+    matchingFiles.sort((a, b) => (a === targetName ? -1 : b === targetName ? 1 : 0));
+
+    for (const filename of matchingFiles) {
+      const fullPath = path.join(artistDir, filename);
+      let handle: fs.promises.FileHandle | null = null;
+      try {
+        const stat = await fs.promises.stat(fullPath);
+        if (stat.isFile() && stat.size >= 1024) {
+          handle = await fs.promises.open(fullPath, 'r');
+          const buf = Buffer.alloc(16);
+          const { bytesRead } = await handle.read(buf, 0, 16, 0);
+          if (bytesRead >= 8 && validateImageMagicBytes(buf)) {
+            return fullPath;
+          }
+        }
+      } catch {
+        // Continue checking other candidates
+      } finally {
+        if (handle) {
+          await handle.close().catch(() => {});
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
 export interface ArtistLocalRefreshResult {
   artistId: number;
   status: 'updated' | 'unchanged' | 'unavailable' | 'failed';

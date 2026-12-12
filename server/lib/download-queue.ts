@@ -276,6 +276,24 @@ export function normalizeYtDlpAudioFormat(format: string): string {
   return normalized || 'mp3';
 }
 
+export function buildYtDlpAudioDownloadArgs(params: {
+  audioFormat: string;
+  quality: string;
+  outputTemplate: string;
+  url: string;
+}): string[] {
+  return [
+    '-x',
+    '--audio-format', params.audioFormat,
+    '--audio-quality', params.quality === '128k' ? '5' : params.quality === '192k' ? '2' : '0',
+    '--no-playlist',
+    '--max-filesize', '100M',
+    '--js-runtimes', 'node',
+    '-o', params.outputTemplate,
+    params.url,
+  ];
+}
+
 export type ReplacementStatus = 'queued' | 'pending' | 'downloading' | 'separating' | 'finalising' | 'completed' | 'failed' | 'cancelled';
 
 export interface ActiveReplacementJob {
@@ -368,17 +386,12 @@ export class DownloadQueueManager {
           downloadedAudioPath = simPath;
           break;
         } else {
-          const dlArgs = [
-            '-x',
-            '--audio-format', normalizedFormat,
-            '--audio-quality', quality === '128k' ? '5' : quality === '192k' ? '2' : '0',
-            '--no-playlist',
-            '--max-filesize', '100M',
-            '--js-runtimes', 'node',
-            '--extractor-args', 'youtube:player_client=android,web',
-            '-o', `${tempFileBase}.%(ext)s`,
-            canonicalTargetUrl,
-          ];
+          const dlArgs = buildYtDlpAudioDownloadArgs({
+            audioFormat: normalizedFormat,
+            quality,
+            outputTemplate: `${tempFileBase}.%(ext)s`,
+            url: canonicalTargetUrl,
+          });
 
           await new Promise<void>((resolve, reject) => {
             execFile(ytDlpPath, dlArgs, { timeout: 300000 }, (err, stdout, stderr) => {
@@ -1346,17 +1359,12 @@ export class DownloadQueueManager {
         if (isPreviewMode) {
             simulateDownload(`${tempFileBase}.${formatExt}`);
         } else {
-            const dlArgs = [
-              '-x',
-              '--audio-format', formatExt === 'opus' ? 'opus' : formatExt,
-              '--audio-quality', job.quality === '128k' ? '5' : job.quality === '192k' ? '2' : '0',
-              '--no-playlist',
-              '--max-filesize', '100M',
-              '--js-runtimes', 'node',
-              '--extractor-args', 'youtube:player_client=android,web',
-              '-o', `${tempFileBase}.%(ext)s`,
-              targetDownloadUrl,
-            ];
+            const dlArgs = buildYtDlpAudioDownloadArgs({
+              audioFormat: formatExt === 'opus' ? 'opus' : formatExt,
+              quality: job.quality,
+              outputTemplate: `${tempFileBase}.%(ext)s`,
+              url: targetDownloadUrl,
+            });
 
             await new Promise<void>((resolve, reject) => {
               const child = execFile(ytDlpPath, dlArgs, { timeout: 300000 }, (err, stdout, stderr) => {

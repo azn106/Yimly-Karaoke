@@ -39,6 +39,17 @@ try {
         New-Item -ItemType Directory -Force -Path $destination | Out-Null
 
         if ($item.Name -eq 'data') {
+            $dbFile = Join-Path $source 'yimly.db'
+            $walFile = Join-Path $source 'yimly.db-wal'
+            if ((Test-Path -LiteralPath $walFile) -and ((Get-Item -LiteralPath $walFile).Length -gt 0)) {
+                if (Get-Command sqlite3 -ErrorAction SilentlyContinue) {
+                    & sqlite3 $dbFile "PRAGMA wal_checkpoint(TRUNCATE);" 2>$null
+                }
+                if ((Test-Path -LiteralPath $walFile) -and ((Get-Item -LiteralPath $walFile).Length -gt 0)) {
+                    Write-Warning "SQLite WAL file ($walFile) still contains uncheckpointed pages; stop the running Yimly server or Docker service before taking a production backup to ensure full consistency."
+                }
+            }
+
             Get-ChildItem -Force -LiteralPath $source |
                 Where-Object { $_.Name -ne 'models' } |
                 Copy-Item -Destination $destination -Recurse -Force

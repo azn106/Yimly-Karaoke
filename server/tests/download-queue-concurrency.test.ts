@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DownloadQueueManager } from '../lib/download-queue.js';
+import { DownloadQueueManager, buildYtDlpAudioDownloadArgs } from '../lib/download-queue.js';
+import { buildYtDlpMetadataArgs } from '../routes/downloader.js';
 import { ProcessingQueueManager } from '../lib/processing-queue.js';
 import type { ProcessSongRequest } from '../lib/song-processor.js';
 import { isPublicRoute } from '../middleware/auth.js';
@@ -111,4 +112,37 @@ test('processing queue rejects only the failed entry and continues draining', as
   assert.equal(results[0].status, 'rejected', 'The failed entry must reject its own promise');
   assert.equal(results[1].status, 'fulfilled', 'A later entry with the same ID must still settle');
   assert.equal(calls, 2, 'The queue must continue after a processing failure');
+});
+
+test('yt-dlp download and metadata args preserve Node EJS runtime without forced player_client', () => {
+  const audioArgs = buildYtDlpAudioDownloadArgs({
+    audioFormat: 'mp3',
+    quality: '320k',
+    outputTemplate: '/tmp/audio_123.%(ext)s',
+    url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+  });
+
+  const jsRuntimeIdx = audioArgs.indexOf('--js-runtimes');
+  assert.notEqual(jsRuntimeIdx, -1, 'Audio download args must include --js-runtimes');
+  assert.equal(audioArgs[jsRuntimeIdx + 1], 'node', 'Audio download args must configure node JS runtime');
+  assert.equal(audioArgs.includes('--extractor-args'), false, 'Audio download args must not force --extractor-args');
+  assert.equal(audioArgs.some(arg => arg.includes('player_client')), false, 'Audio download args must not hardcode player_client');
+  assert.equal(audioArgs.at(-1), 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+
+  const trackMetaArgs = buildYtDlpMetadataArgs('https://www.youtube.com/watch?v=dQw4w9WgXcQ', false);
+  const trackJsIdx = trackMetaArgs.indexOf('--js-runtimes');
+  assert.notEqual(trackJsIdx, -1, 'Track metadata args must include --js-runtimes');
+  assert.equal(trackMetaArgs[trackJsIdx + 1], 'node', 'Track metadata args must configure node JS runtime');
+  assert.equal(trackMetaArgs.includes('--dump-json'), true);
+  assert.equal(trackMetaArgs.includes('--extractor-args'), false, 'Track metadata args must not force --extractor-args');
+  assert.equal(trackMetaArgs.some(arg => arg.includes('player_client')), false, 'Track metadata args must not hardcode player_client');
+
+  const playlistMetaArgs = buildYtDlpMetadataArgs('https://www.youtube.com/playlist?list=PL123', true);
+  const plJsIdx = playlistMetaArgs.indexOf('--js-runtimes');
+  assert.notEqual(plJsIdx, -1, 'Playlist metadata args must include --js-runtimes');
+  assert.equal(playlistMetaArgs[plJsIdx + 1], 'node', 'Playlist metadata args must configure node JS runtime');
+  assert.equal(playlistMetaArgs.includes('--ignore-errors'), true);
+  assert.equal(playlistMetaArgs.includes('--dump-json'), true);
+  assert.equal(playlistMetaArgs.includes('--extractor-args'), false, 'Playlist metadata args must not force --extractor-args');
+  assert.equal(playlistMetaArgs.some(arg => arg.includes('player_client')), false, 'Playlist metadata args must not hardcode player_client');
 });

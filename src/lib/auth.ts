@@ -92,6 +92,10 @@ export function initAuthFetchInterceptor(): void {
                       urlString.includes('/api/') ||
                       (Boolean(origin) && urlString.startsWith(origin + '/api/'));
 
+    let sentToken: string | null = null;
+    const isAuthMutation =
+      urlString.includes('/api/auth/login') || urlString.includes('/api/setup');
+
     if (isApiCall) {
       init = init ? { ...init } : {};
 
@@ -103,6 +107,7 @@ export function initAuthFetchInterceptor(): void {
 
       const token = getAuthToken();
       if (token) {
+        sentToken = token;
         if (!init.headers) {
           init.headers = { 'Authorization': `Bearer ${token}` };
         } else if (init.headers instanceof Headers) {
@@ -125,7 +130,13 @@ export function initAuthFetchInterceptor(): void {
     }
 
     return originalFetch.call(this, input, init).then(response => {
-      if (response.status === 401) {
+      if (
+        response.status === 401 &&
+        isApiCall &&
+        !isAuthMutation &&
+        sentToken &&
+        getAuthToken() === sentToken
+      ) {
         clearAuthToken();
       }
       return response;

@@ -129,7 +129,7 @@ export async function fetchKugouLyrics(
 
   // Try mobilecdn search API (standard mobile endpoint, no signature required)
   try {
-    const mobileUrl = `http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=${encodeURIComponent(query)}&page=1&pagesize=15`;
+    const mobileUrl = `https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=${encodeURIComponent(query)}&page=1&pagesize=15`;
     const searchRes = await fetch(mobileUrl, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -179,7 +179,7 @@ export async function fetchKugouLyrics(
         .map(k => `${encodeURIComponent(k)}=${encodeURIComponent(searchParams[k])}`)
         .join('&');
 
-      const searchRes = await fetch(`http://complexsearch.kugou.com/v2/search/song?${queryStr}`, {
+      const searchRes = await fetch(`https://complexsearch.kugou.com/v2/search/song?${queryStr}`, {
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         },
@@ -317,7 +317,7 @@ export async function fetchKugouLyrics(
       const dlQuery = Object.keys(dlParams)
         .map(k => `${k}=${encodeURIComponent(dlParams[k])}`)
         .join('&');
-      const downloadUrl = `http://lyrics.kugou.com/download?${dlQuery}`;
+      const downloadUrl = `https://lyrics.kugou.com/download?${dlQuery}`;
 
       const downloadRes = await fetch(downloadUrl, {
         headers: {
