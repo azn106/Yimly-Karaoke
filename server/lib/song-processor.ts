@@ -7,8 +7,6 @@ import {
   installInstrumentalForSong,
   resolveCanonicalInstrumentalPath,
 } from './instrumental-pipeline.js';
-import { fetchSongDualLyrics } from '../lyrics/manager.js';
-import { getElrcLineLeadInMsFromDb } from '../karaoke-sync-config.js';
 import { importSingleAudioFile, CanonicalImportMetadata } from './scanner.js';
 import { db } from '../db/index.js';
 import { queueItems } from '../db/schema.js';
@@ -30,17 +28,6 @@ export interface ProcessSongRequest {
   artworkUrl?: string;
 }
 
-async function atomicWriteFile(targetPath: string, content: string) {
-  const tempPath = `${targetPath}.tmp.${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-  try {
-    await fs.promises.writeFile(tempPath, content, 'utf-8');
-    await fs.promises.rename(tempPath, targetPath);
-  } catch (err) {
-    try { await fs.promises.unlink(tempPath); } catch {}
-    throw err;
-  }
-}
-
 /**
  * Executes the complete Yimly standalone processing pipeline:
  *
@@ -49,10 +36,6 @@ async function atomicWriteFile(targetPath: string, content: string) {
  * PROCESSING (queue status updated and broadcast)
  *   ↓
  * Shared Instrumental Pipeline (Demucs via shared lock -> FFmpeg 320k MP3 -> verifyValidMp3File)
- *   ↓
- * Cloud lyric providers (NetEase → QQ Music → Kugou → Musixmatch)
- *   ↓
- * LRC / eLRC written to disk
  *   ↓
  * Register main audio + Shared instrumental installation & scanner verification
  *   ↓
@@ -69,8 +52,6 @@ export async function processDownloadedSong(req: ProcessSongRequest): Promise<vo
   // Instrumental output is always genuine MP3 with a .mp3 extension,
   // regardless of the original recording's container/extension (e.g. .flac, .m4a, .wav, .opus).
   const targetInstrumentalPath = resolveCanonicalInstrumentalPath(originalAudioPath, dir, baseName);
-  const targetLrcPath = path.join(dir, `${baseName}.lrc`);
-  const targetElrcPath = path.join(dir, `${baseName}.elrc.lrc`);
 
   console.log(`[SongProcessor] Starting processing pipeline for "${title}" by "${artist}" (Track ${downloadTrackId})`);
 
@@ -125,28 +106,6 @@ export async function processDownloadedSong(req: ProcessSongRequest): Promise<vo
           artworkUrl: req.artworkUrl,
         },
       });
-    }
-
-    // 3. Lyrics retrieval: NetEase → QQ Music → Kugou → Musixmatch cascade
-    try {
-      const configuredLeadInMs = await getElrcLineLeadInMsFromDb();
-      console.log(`[SongProcessor] Retrieving cloud lyrics (NetEase -> QQ -> Kugou -> Musixmatch) with lead-in ${configuredLeadInMs}ms...`);
-      const dualResult = await fetchSongDualLyrics(title, artist, album, duration, {
-        leadInMs: configuredLeadInMs,
-        onLog: (msg) => console.log(`[SongProcessor Lyric] ${msg}`),
-      });
-
-      if (dualResult.elrcResult?.elrc && !fs.existsSync(targetElrcPath)) {
-        await atomicWriteFile(targetElrcPath, dualResult.elrcResult.elrc);
-        console.log(`[SongProcessor] Saved word-synced eLRC from ${dualResult.elrcResult.source}`);
-      }
-
-      if (dualResult.lrcResult?.lrc && !fs.existsSync(targetLrcPath)) {
-        await atomicWriteFile(targetLrcPath, dualResult.lrcResult.lrc);
-        console.log(`[SongProcessor] Saved line-synced LRC from ${dualResult.lrcResult.source}`);
-      }
-    } catch (lyricErr) {
-      console.warn(`[SongProcessor] Cloud lyrics fetch failed (non-fatal):`, lyricErr);
     }
 
     // 4. Library Registration & Shared Instrumental Installation

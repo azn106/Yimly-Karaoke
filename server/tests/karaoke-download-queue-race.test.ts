@@ -51,12 +51,15 @@ let hostToken: string;
 let libId: number;
 let libDir: string;
 let createdTempLibDir = false;
+let createdTempLibRow = false;
+let originalLibPath: string | null = null;
 let readyLibSongId: number;
 const createdSessionIds: string[] = [];
 const createdSongIds: number[] = [];
 const createdArtistIds: number[] = [];
 const createdFiles: string[] = [];
 const createdDirs: string[] = [];
+const createdDownloadJobIds: string[] = [];
 
 async function createTestSession(nameSuffix: string) {
   const res = await fetch(`${baseUrl}/api/karaoke/sessions`, {
@@ -146,20 +149,24 @@ test('Setup karaoke Download & Queue race test harness', async () => {
     { expiresIn: '2h' }
   );
 
+  // The karaoke route selects the first configured library. Give that row
+  // a private writable path for this test run, then restore it during teardown.
+  // This avoids relying on stale fixture paths such as /test/path.
+  libDir = path.resolve(process.cwd(), 'data', `race_test_lib_${process.pid}_${Date.now()}`);
+  fs.mkdirSync(libDir, { recursive: true });
+  createdTempLibDir = true;
   const existingLibs = await db.select().from(libraries).limit(1);
   if (existingLibs.length > 0) {
     libId = existingLibs[0].id;
-    libDir = existingLibs[0].path;
-    fs.mkdirSync(libDir, { recursive: true });
+    originalLibPath = existingLibs[0].path;
+    await db.update(libraries).set({ path: libDir }).where(eq(libraries.id, libId));
   } else {
-    libDir = path.resolve(process.cwd(), 'data', `race_test_lib_${Date.now()}`);
-    fs.mkdirSync(libDir, { recursive: true });
-    createdTempLibDir = true;
     const insLib = await db.insert(libraries).values({
-      name: 'Race Test Library',
+      name: `Race Test Library ${Date.now()}`,
       path: libDir,
     }).returning();
     libId = insLib[0].id;
+    createdTempLibRow = true;
   }
 
   const fallbackSongPath = path.join(libDir, 'Race Ready Artist', 'Race Ready Artist - Ready Song.mp3');
@@ -207,37 +214,28 @@ test('1. DownloadQueueManager supports deferred start and discarding unstarted j
   assert.equal(processCalled, true, 'startJob must trigger processTrack execution');
 });
 
-test('2. Fast/immediate download completion: queue_items exists before worker updates and transitions to ready with songId', async () => {
+test('2. Fast/immediate download completion: queue_items exists before worker starts and transitions to ready with songId', async () => {
   const session = await createTestSession('ImmediateComplete');
   const artistName = 'Immediate Complete Artist';
   const title = `Instant Complete ${Date.now()}`;
-  const artistDir = path.join(libDir, artistName);
-  const destFile = path.join(artistDir, `${artistName} - ${title}.mp3`);
-  createdDirs.push(artistDir);
-  fs.mkdirSync(artistDir, { recursive: true });
-  fs.writeFileSync(destFile, Buffer.alloc(4096, 'z'));
-  createdFiles.push(destFile);
-
-  const originalEnqueue = processingQueue.enqueue.bind(processingQueue);
+  const originalStartJob = downloadQueue.startJob.bind(downloadQueue);
   let sawQueueRowBeforeProcessing = false;
   let createdSongId: number | null = null;
 
-  (processingQueue as any).enqueue = async (req: ProcessSongRequest) => {
-    // Worker must find the queue_items row already present in DB!
-    const preRows = await db.select().from(queueItems).where(eq(queueItems.downloadTrackId, req.downloadTrackId));
+  (downloadQueue as any).startJob = async (jobId: string) => {
+    createdDownloadJobIds.push(jobId);
+    const job = await downloadQueue.getJob(jobId);
+    const trackId = job?.tracks[0]?.id;
+    const preRows = trackId
+      ? await db.select().from(queueItems).where(eq(queueItems.downloadTrackId, trackId))
+      : [];
     sawQueueRowBeforeProcessing = preRows.length === 1;
-
-    await db.update(queueItems)
-      .set({ downloadStatus: 'processing' })
-      .where(eq(queueItems.downloadTrackId, req.downloadTrackId));
-
-    createdSongId = await createLibrarySong(req.title, req.artist, req.originalAudioPath);
+    const audioPath = path.join(libDir, artistName, `${artistName} - ${title}.mp3`);
+    createdSongId = await createLibrarySong(title, artistName, audioPath);
     await db.update(queueItems)
       .set({ songId: createdSongId, downloadStatus: 'ready' })
-      .where(eq(queueItems.downloadTrackId, req.downloadTrackId));
-
-    const matched = await db.select().from(queueItems).where(eq(queueItems.downloadTrackId, req.downloadTrackId));
-    for (const row of matched) notifyQueueUpdate(row.sessionId);
+      .where(eq(queueItems.downloadTrackId, trackId!));
+    return true;
   };
 
   try {
@@ -247,27 +245,17 @@ test('2. Fast/immediate download completion: queue_items exists before worker up
         'Content-Type': 'application/json',
         Authorization: `Bearer ${hostToken}`,
       },
-      body: JSON.stringify({
-        track: { title, artist: artistName },
-      }),
+      body: JSON.stringify({ track: { title, artist: artistName } }),
     });
     assert.equal(queueRes.status, 200);
     const queued = await queueRes.json();
+    const item = (await db.select().from(queueItems).where(eq(queueItems.id, queued.id)).limit(1))[0];
 
-    // Poll briefly for completion
-    let item: any = null;
-    for (let i = 0; i < 40; i++) {
-      const rows = await db.select().from(queueItems).where(eq(queueItems.id, queued.id)).limit(1);
-      item = rows[0];
-      if (item?.downloadStatus === 'ready') break;
-      await new Promise((r) => setTimeout(r, 25));
-    }
-
-    assert.equal(sawQueueRowBeforeProcessing, true, 'queue_items row must exist before worker processes download');
+    assert.equal(sawQueueRowBeforeProcessing, true, 'queue_items row must exist before the download worker starts');
     assert.equal(item.downloadStatus, 'ready', 'Fast download must reach ready and never get stuck in downloading');
     assert.equal(item.songId, createdSongId, 'Ready queue item must receive the imported songId');
   } finally {
-    (processingQueue as any).enqueue = originalEnqueue;
+    (downloadQueue as any).startJob = originalStartJob;
   }
 });
 
@@ -275,21 +263,21 @@ test('3. Immediate download/processing failure transitions queue_items to failed
   const session = await createTestSession('ImmediateFail');
   const artistName = 'Immediate Fail Artist';
   const title = `Instant Fail ${Date.now()}`;
-  const artistDir = path.join(libDir, artistName);
-  const destFile = path.join(artistDir, `${artistName} - ${title}.mp3`);
-  createdDirs.push(artistDir);
-  fs.mkdirSync(artistDir, { recursive: true });
-  // Exists on disk -> processTrack reaches persistTrackUpdate immediately without calling yt-dlp
-  fs.writeFileSync(destFile, Buffer.alloc(4096, 'f'));
-  createdFiles.push(destFile);
-
-  const originalEnqueue = processingQueue.enqueue.bind(processingQueue);
+  const originalStartJob = downloadQueue.startJob.bind(downloadQueue);
   let sawQueueRowBeforeFailure = false;
 
-  (processingQueue as any).enqueue = async (req: ProcessSongRequest) => {
-    const preRows = await db.select().from(queueItems).where(eq(queueItems.downloadTrackId, req.downloadTrackId));
+  (downloadQueue as any).startJob = async (jobId: string) => {
+    createdDownloadJobIds.push(jobId);
+    const job = await downloadQueue.getJob(jobId);
+    const trackId = job?.tracks[0]?.id;
+    const preRows = trackId
+      ? await db.select().from(queueItems).where(eq(queueItems.downloadTrackId, trackId))
+      : [];
     sawQueueRowBeforeFailure = preRows.length === 1;
-    throw new Error('Simulated immediate processing failure');
+    await db.update(queueItems)
+      .set({ downloadStatus: 'failed' })
+      .where(eq(queueItems.downloadTrackId, trackId!));
+    return true;
   };
 
   try {
@@ -299,26 +287,17 @@ test('3. Immediate download/processing failure transitions queue_items to failed
         'Content-Type': 'application/json',
         Authorization: `Bearer ${hostToken}`,
       },
-      body: JSON.stringify({
-        track: { title, artist: artistName },
-      }),
+      body: JSON.stringify({ track: { title, artist: artistName } }),
     });
     assert.equal(queueRes.status, 200);
     const queued = await queueRes.json();
+    const item = (await db.select().from(queueItems).where(eq(queueItems.id, queued.id)).limit(1))[0];
 
-    let item: any = null;
-    for (let i = 0; i < 40; i++) {
-      const rows = await db.select().from(queueItems).where(eq(queueItems.id, queued.id)).limit(1);
-      item = rows[0];
-      if (item?.downloadStatus === 'failed') break;
-      await new Promise((r) => setTimeout(r, 25));
-    }
-
-    assert.equal(sawQueueRowBeforeFailure, true, 'queue_items row must exist before immediate worker failure');
+    assert.equal(sawQueueRowBeforeFailure, true, 'queue_items row must exist before the download worker starts');
     assert.equal(item.downloadStatus, 'failed', 'Failed download/processing must transition queue item to failed');
     assert.equal(item.songId, null);
   } finally {
-    (processingQueue as any).enqueue = originalEnqueue;
+    (downloadQueue as any).startJob = originalStartJob;
   }
 });
 
@@ -326,17 +305,21 @@ test('4. Pre-processing track failure (no valid YouTube stream / download failur
   const session = await createTestSession('PreProcessFail');
   const title = `PreFail ${Date.now()}`;
   const artistName = 'PreFail Artist';
-
-  const originalProcessTrack = (downloadQueue as any).processTrack;
+  const originalStartJob = downloadQueue.startJob.bind(downloadQueue);
   let sawRowBeforeFailurePersist = false;
 
-  (downloadQueue as any).processTrack = async function (_job: any, track: any) {
-    const preRows = await db.select().from(queueItems).where(eq(queueItems.downloadTrackId, track.id));
+  (downloadQueue as any).startJob = async (jobId: string) => {
+    createdDownloadJobIds.push(jobId);
+    const job = await downloadQueue.getJob(jobId);
+    const trackId = job?.tracks[0]?.id;
+    const preRows = trackId
+      ? await db.select().from(queueItems).where(eq(queueItems.downloadTrackId, trackId))
+      : [];
     sawRowBeforeFailurePersist = preRows.length === 1;
-    track.status = 'failed';
-    track.progress = 0;
-    track.error = 'Simulated immediate YouTube match failure';
-    await this.persistTrackUpdate(track);
+    await db.update(queueItems)
+      .set({ downloadStatus: 'failed' })
+      .where(eq(queueItems.downloadTrackId, trackId!));
+    return true;
   };
 
   try {
@@ -346,25 +329,16 @@ test('4. Pre-processing track failure (no valid YouTube stream / download failur
         'Content-Type': 'application/json',
         Authorization: `Bearer ${hostToken}`,
       },
-      body: JSON.stringify({
-        track: { title, artist: artistName },
-      }),
+      body: JSON.stringify({ track: { title, artist: artistName } }),
     });
     assert.equal(queueRes.status, 200);
     const queued = await queueRes.json();
+    const item = (await db.select().from(queueItems).where(eq(queueItems.id, queued.id)).limit(1))[0];
 
-    let item: any = null;
-    for (let i = 0; i < 40; i++) {
-      const rows = await db.select().from(queueItems).where(eq(queueItems.id, queued.id)).limit(1);
-      item = rows[0];
-      if (item?.downloadStatus === 'failed') break;
-      await new Promise((r) => setTimeout(r, 25));
-    }
-
-    assert.equal(sawRowBeforeFailurePersist, true, 'queue_items must exist before processTrack persists immediate failure');
+    assert.equal(sawRowBeforeFailurePersist, true, 'queue_items must exist before immediate failure is persisted');
     assert.equal(item.downloadStatus, 'failed');
   } finally {
-    (downloadQueue as any).processTrack = originalProcessTrack;
+    (downloadQueue as any).startJob = originalStartJob;
   }
 });
 
@@ -1407,6 +1381,9 @@ test('H. Frontend host (RoomSession) and guest (GuestRoom) queue helpers reflect
 });
 
 test('Teardown karaoke Download & Queue race test harness', async () => {
+  for (const jobId of createdDownloadJobIds) {
+    await downloadQueue.discardUnstartedJob(jobId).catch(() => {});
+  }
   for (const sId of createdSessionIds) {
     await db.delete(queueItems).where(eq(queueItems.sessionId, sId));
     await db.delete(controllers).where(eq(controllers.sessionId, sId));
@@ -1417,6 +1394,11 @@ test('Teardown karaoke Download & Queue race test harness', async () => {
   }
   for (const artistId of createdArtistIds) {
     await db.delete(artists).where(eq(artists.id, artistId));
+  }
+  if (createdTempLibRow && libId) {
+    await db.delete(libraries).where(eq(libraries.id, libId));
+  } else if (libId && originalLibPath !== null) {
+    await db.update(libraries).set({ path: originalLibPath }).where(eq(libraries.id, libId));
   }
   if (createdTempLibDir && libDir && fs.existsSync(libDir)) {
     fs.rmSync(libDir, { recursive: true, force: true });

@@ -7,6 +7,8 @@ import { replaceSongRecordingSource, replaceSongInstrumental, getReplacementJob,
 import { formatArtistDisplay, cleanupOrphanedRecords } from '../lib/artist-utils.js';
 import { broadcastSongOffsetToRooms, getRoomState } from '../ws/index.js';
 import { isLrcContentValid } from '../lib/lyrics.js';
+import { fetchSongDualLyrics } from '../lyrics/manager.js';
+import { getElrcLineLeadInMsFromDb } from '../karaoke-sync-config.js';
 import { resolveDataDir } from '../lib/paths.js';
 import fs from 'fs';
 import path from 'path';
@@ -737,6 +739,121 @@ router.get('/:id/lyrics', async (req, res) => {
   } catch (error) {
     console.error('Failed to fetch lyrics:', error);
     res.status(500).json({ error: 'Failed to fetch lyrics' });
+  }
+});
+
+// Manual lyrics refetch is deliberately user-triggered; there is no automatic retry loop.
+const activeLyricsRefetches = new Set<number>();
+
+router.post('/:id/lyrics/refetch', async (req: AuthenticatedRequest, res: any) => {
+  const id = Number.parseInt(req.params.id, 10);
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid song ID' });
+  if (activeLyricsRefetches.has(id)) {
+    return res.status(409).json({ error: 'A lyrics refetch is already running for this song' });
+  }
+
+  activeLyricsRefetches.add(id);
+  try {
+    const songRows = await db.select({
+      title: songs.title,
+      artist: artists.name,
+      album: albums.title,
+      duration: songs.duration,
+      audioPath: songs.mainAudioPath,
+      instrumentalPath: songs.instrumentalAudioPath,
+    })
+      .from(songs)
+      .leftJoin(artists, eq(songs.artistId, artists.id))
+      .leftJoin(albums, eq(songs.albumId, albums.id))
+      .where(eq(songs.id, id))
+      .limit(1);
+
+    if (songRows.length === 0) return res.status(404).json({ error: 'Song not found' });
+    const song = songRows[0];
+    const audioPath = song.audioPath || song.instrumentalPath;
+    if (!audioPath) return res.status(400).json({ error: 'Song has no audio path associated' });
+    if (!fs.existsSync(audioPath)) return res.status(404).json({ error: 'Song audio file not found' });
+
+    const dir = path.dirname(audioPath);
+    if (!fs.existsSync(dir)) return res.status(404).json({ error: 'Song music folder not found' });
+    const audioExt = path.extname(audioPath);
+    const audioBase = path.basename(audioPath, audioExt);
+    const cleanBase = audioBase.replace(/\s*\((instrumental|karaoke|vocals|backing version|backing)\)\s*/gi, '').trim();
+    const lrcPath = path.join(dir, `${cleanBase}.lrc`);
+    const elrcPath = path.join(dir, `${cleanBase}.elrc.lrc`);
+    const existingRows = await db.select().from(lyrics).where(eq(lyrics.songId, id)).limit(1);
+    const existingLyrics = existingRows[0];
+
+    const isValidFile = async (filePath?: string | null) => {
+      if (!filePath || !fs.existsSync(filePath)) return false;
+      try {
+        return isLrcContentValid(await fs.promises.readFile(filePath, 'utf-8'));
+      } catch {
+        return false;
+      }
+    };
+
+    // Check both DB-referenced files and canonical sidecars. A valid file may
+    // already exist on disk even when the lyrics table has not indexed it yet.
+    const findValidFile = async (candidates: Array<string | null | undefined>) => {
+      for (const candidate of candidates) {
+        if (await isValidFile(candidate)) return candidate!;
+      }
+      return null;
+    };
+    const existingLrcPath = await findValidFile([existingLyrics?.lrcPath, lrcPath]);
+    const existingElrcPath = await findValidFile([existingLyrics?.elrcPath, elrcPath]);
+    const existingLrcValid = !!existingLrcPath;
+    const existingElrcValid = !!existingElrcPath;
+    const targetLrcPath = existingLrcPath || lrcPath;
+    const targetElrcPath = existingElrcPath || elrcPath;
+
+    const leadInMs = await getElrcLineLeadInMsFromDb();
+    const result = await fetchSongDualLyrics(song.title, song.artist || '', song.album || undefined, song.duration || undefined, {
+      leadInMs,
+      onLog: (message) => console.log(`[Manual Lyrics Refetch] ${message}`),
+    });
+
+    // Keep valid existing files. A manual refetch may fill missing formats, but
+    // it must not replace a user's existing good lyrics with a provider result.
+    let savedLrc = false;
+    let savedElrc = false;
+    if (!existingLrcValid && result.lrcResult?.lrc) {
+      await fs.promises.writeFile(targetLrcPath, result.lrcResult.lrc, 'utf-8');
+      savedLrc = true;
+    }
+    if (!existingElrcValid && result.elrcResult?.elrc) {
+      await fs.promises.writeFile(targetElrcPath, result.elrcResult.elrc, 'utf-8');
+      savedElrc = true;
+    }
+
+    const lrcExists = existingLrcValid || savedLrc;
+    const elrcExists = existingElrcValid || savedElrc;
+    if (lrcExists || elrcExists) {
+      const values: any = {};
+      if (lrcExists) values.lrcPath = targetLrcPath;
+      if (elrcExists) values.elrcPath = targetElrcPath;
+      if (existingLyrics) {
+        await db.update(lyrics).set(values).where(eq(lyrics.id, existingLyrics.id));
+      } else {
+        await db.insert(lyrics).values({ songId: id, ...values });
+      }
+    }
+
+    return res.json({
+      success: true,
+      found: lrcExists || elrcExists,
+      hasLrc: lrcExists,
+      hasElrc: elrcExists,
+      savedLrc,
+      savedElrc,
+      providersSearched: result.steps.map((step) => step.provider),
+    });
+  } catch (error) {
+    console.error(`[Manual Lyrics Refetch] Failed for song ${id}:`, error);
+    return res.status(500).json({ error: 'Failed to refetch lyrics' });
+  } finally {
+    activeLyricsRefetches.delete(id);
   }
 });
 
