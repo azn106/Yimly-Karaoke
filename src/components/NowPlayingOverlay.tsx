@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Play, Pause, SkipBack, SkipForward, Shuffle, Repeat, Repeat1, ListMusic, Music, ChevronUp, ChevronDown, Volume2, VolumeX, Volume1, Captions, LoaderCircle } from 'lucide-react';
+import { Play, Pause, SkipBack, SkipForward, Shuffle, Repeat, Repeat1, ListMusic, Music, ChevronUp, ChevronDown, Volume2, VolumeX, Volume1, Captions, LoaderCircle, RefreshCw } from 'lucide-react';
 import { usePlayback } from '../context/PlaybackContext';
 import EqualizerIndicator from './EqualizerIndicator';
 import { computeWordIntervals, calculateWordProgress } from '../utils/lyricsProgress';
@@ -52,6 +52,9 @@ export default function NowPlayingOverlay({ mode = 'overlay' }: { mode?: 'overla
   const [lyricsFormat, setLyricsFormat] = useState<'lrc' | 'elrc'>('lrc');
   const [lyricsLoading, setLyricsLoading] = useState(false);
   const [lyricsUnavailable, setLyricsUnavailable] = useState(false);
+  const [lyricsRefetching, setLyricsRefetching] = useState(false);
+  const [lyricsRefetchMessage, setLyricsRefetchMessage] = useState('');
+  const [lyricsReloadToken, setLyricsReloadToken] = useState(0);
   const [elrcDisplayLeadInMs, setElrcDisplayLeadInMs] = useState<number>(() => getLyricsSettings().elrcDisplayLeadInMs ?? 1500);
   const activeLyricRef = useRef<HTMLDivElement>(null);
   const fullscreenActiveLyricRef = useRef<HTMLDivElement>(null);
@@ -207,6 +210,7 @@ export default function NowPlayingOverlay({ mode = 'overlay' }: { mode?: 'overla
     // Track changes should refresh lyric data without changing the user's current player view.
     setLyricsLines([]);
     setLyricsUnavailable(false);
+    setLyricsRefetchMessage('');
   }, [currentSong?.id]);
 
   useEffect(() => {
@@ -225,7 +229,36 @@ export default function NowPlayingOverlay({ mode = 'overlay' }: { mode?: 'overla
     };
     loadLyrics().finally(() => { if (!controller.signal.aborted) setLyricsLoading(false); });
     return () => controller.abort();
-  }, [showLyrics, isLyricsFullscreen, currentSong?.id]);
+  }, [showLyrics, isLyricsFullscreen, currentSong?.id, lyricsReloadToken]);
+
+  const handleRefetchLyrics = async (event: React.MouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    if (!currentSong?.id || lyricsRefetching) return;
+    setLyricsRefetching(true);
+    setLyricsRefetchMessage('');
+    try {
+      const response = await fetch(`/api/songs/${currentSong.id}/lyrics/refetch`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || 'Could not refetch lyrics');
+      if (result.found) {
+        setLyricsUnavailable(false);
+        setLyricsReloadToken((value) => value + 1);
+        setLyricsRefetchMessage('Lyrics found. Loading…');
+      } else {
+        setLyricsUnavailable(true);
+        setLyricsRefetchMessage('No lyrics found this time. You can try again later.');
+      }
+    } catch (error) {
+      setLyricsUnavailable(true);
+      setLyricsRefetchMessage(error instanceof Error ? error.message : 'Could not refetch lyrics');
+    } finally {
+      setLyricsRefetching(false);
+    }
+  };
 
   const lyricStart = (line?: TimedLyricLine) => line?.words?.length ? line.words[0].start : (line?.time ?? Infinity);
   const activeLyricIndex = lyricsLines.reduce((active, line, index) => lyricStart(line) <= currentTime ? index : active, -1);
@@ -433,7 +466,7 @@ export default function NowPlayingOverlay({ mode = 'overlay' }: { mode?: 'overla
                       {lyricsLoading ? (
                         <div className="h-full flex flex-col items-center justify-center gap-3 text-white/80"><LoaderCircle className="w-7 h-7 animate-spin" /><span className="text-sm">Loading synced lyrics…</span></div>
                       ) : lyricsUnavailable ? (
-                        <div className="h-full flex flex-col items-center justify-center gap-2 text-white/80"><Captions className="w-8 h-8 text-pink-200/80" /><p className="text-sm font-medium">No synced lyrics available</p><p className="text-xs text-white/55">Add an LRC file to this song’s music folder to display lyrics here.</p></div>
+                        <div className="h-full flex flex-col items-center justify-center gap-2 text-white/80"><Captions className="w-8 h-8 text-pink-200/80" /><p className="text-sm font-medium">No synced lyrics available</p><p className="text-xs text-white/55">Search the lyrics providers again for this song.</p><button type="button" onClick={handleRefetchLyrics} disabled={lyricsRefetching} className="mt-2 inline-flex items-center gap-2 rounded-lg border border-pink-200/40 bg-pink-200/10 px-4 py-2 text-sm font-semibold text-pink-100 transition-colors hover:bg-pink-200/20 disabled:cursor-not-allowed disabled:opacity-50"><RefreshCw className={`h-4 w-4 ${lyricsRefetching ? 'animate-spin' : ''}`} />{lyricsRefetching ? 'Refetching lyrics…' : 'Refetch Lyrics'}</button>{lyricsRefetchMessage ? <p className="max-w-xs text-xs text-white/65" role="status">{lyricsRefetchMessage}</p> : null}</div>
                       ) : (
                         <div className="w-full h-full min-h-0 flex items-center justify-center px-2 text-center" data-lyrics-section="0">
                           {coverLyricIndex >= 0 && lyricsLines[coverLyricIndex] ? (() => {
