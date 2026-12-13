@@ -779,6 +779,22 @@ router.post('/:id/lyrics/refetch', async (req: AuthenticatedRequest, res: any) =
     const cleanBase = audioBase.replace(/\s*\((instrumental|karaoke|vocals|backing version|backing)\)\s*/gi, '').trim();
     const lrcPath = path.join(dir, `${cleanBase}.lrc`);
     const elrcPath = path.join(dir, `${cleanBase}.elrc.lrc`);
+    const existingRows = await db.select().from(lyrics).where(eq(lyrics.songId, id)).limit(1);
+    const existingLyrics = existingRows[0];
+
+    const isValidFile = async (filePath?: string | null) => {
+      if (!filePath || !fs.existsSync(filePath)) return false;
+      try {
+        return isLrcContentValid(await fs.promises.readFile(filePath, 'utf-8'));
+      } catch {
+        return false;
+      }
+    };
+
+    const existingLrcValid = await isValidFile(existingLyrics?.lrcPath);
+    const existingElrcValid = await isValidFile(existingLyrics?.elrcPath);
+    const targetLrcPath = existingLrcValid ? existingLyrics!.lrcPath! : lrcPath;
+    const targetElrcPath = existingElrcValid ? existingLyrics!.elrcPath! : elrcPath;
 
     const leadInMs = await getElrcLineLeadInMsFromDb();
     const result = await fetchSongDualLyrics(song.title, song.artist || '', song.album || undefined, song.duration || undefined, {
@@ -790,33 +806,23 @@ router.post('/:id/lyrics/refetch', async (req: AuthenticatedRequest, res: any) =
     // it must not replace a user's existing good lyrics with a provider result.
     let savedLrc = false;
     let savedElrc = false;
-    if (result.lrcResult?.lrc) {
-      const existingValid = fs.existsSync(lrcPath)
-        && isLrcContentValid(await fs.promises.readFile(lrcPath, 'utf-8'));
-      if (!existingValid) {
-        await fs.promises.writeFile(lrcPath, result.lrcResult.lrc, 'utf-8');
-        savedLrc = true;
-      }
+    if (!existingLrcValid && result.lrcResult?.lrc) {
+      await fs.promises.writeFile(targetLrcPath, result.lrcResult.lrc, 'utf-8');
+      savedLrc = true;
     }
-    if (result.elrcResult?.elrc) {
-      const existingValid = fs.existsSync(elrcPath)
-        && isLrcContentValid(await fs.promises.readFile(elrcPath, 'utf-8'));
-      if (!existingValid) {
-        await fs.promises.writeFile(elrcPath, result.elrcResult.elrc, 'utf-8');
-        savedElrc = true;
-      }
+    if (!existingElrcValid && result.elrcResult?.elrc) {
+      await fs.promises.writeFile(targetElrcPath, result.elrcResult.elrc, 'utf-8');
+      savedElrc = true;
     }
 
-    const lrcExists = fs.existsSync(lrcPath) && isLrcContentValid(await fs.promises.readFile(lrcPath, 'utf-8'));
-    const elrcExists = fs.existsSync(elrcPath) && isLrcContentValid(await fs.promises.readFile(elrcPath, 'utf-8'));
+    const lrcExists = existingLrcValid || savedLrc;
+    const elrcExists = existingElrcValid || savedElrc;
     if (lrcExists || elrcExists) {
-      const existing = await db.select({ id: lyrics.id }).from(lyrics).where(eq(lyrics.songId, id)).limit(1);
-      const values: any = {
-        lrcPath: lrcExists ? lrcPath : '',
-        elrcPath: elrcExists ? elrcPath : null,
-      };
-      if (existing.length > 0) {
-        await db.update(lyrics).set(values).where(eq(lyrics.id, existing[0].id));
+      const values: any = {};
+      if (lrcExists) values.lrcPath = targetLrcPath;
+      if (elrcExists) values.elrcPath = targetElrcPath;
+      if (existingLyrics) {
+        await db.update(lyrics).set(values).where(eq(lyrics.id, existingLyrics.id));
       } else {
         await db.insert(lyrics).values({ songId: id, ...values });
       }
