@@ -267,6 +267,7 @@ test('3. Immediate download/processing failure transitions queue_items to failed
   let sawQueueRowBeforeFailure = false;
 
   (downloadQueue as any).startJob = async (jobId: string) => {
+    createdDownloadJobIds.push(jobId);
     const job = await downloadQueue.getJob(jobId);
     const trackId = job?.tracks[0]?.id;
     const preRows = trackId
@@ -308,6 +309,7 @@ test('4. Pre-processing track failure (no valid YouTube stream / download failur
   let sawRowBeforeFailurePersist = false;
 
   (downloadQueue as any).startJob = async (jobId: string) => {
+    createdDownloadJobIds.push(jobId);
     const job = await downloadQueue.getJob(jobId);
     const trackId = job?.tracks[0]?.id;
     const preRows = trackId
