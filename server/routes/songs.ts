@@ -793,10 +793,20 @@ router.post('/:id/lyrics/refetch', async (req: AuthenticatedRequest, res: any) =
       }
     };
 
-    const existingLrcValid = await isValidFile(existingLyrics?.lrcPath);
-    const existingElrcValid = await isValidFile(existingLyrics?.elrcPath);
-    const targetLrcPath = existingLrcValid ? existingLyrics!.lrcPath! : lrcPath;
-    const targetElrcPath = existingElrcValid ? existingLyrics!.elrcPath! : elrcPath;
+    // Check both DB-referenced files and canonical sidecars. A valid file may
+    // already exist on disk even when the lyrics table has not indexed it yet.
+    const findValidFile = async (candidates: Array<string | null | undefined>) => {
+      for (const candidate of candidates) {
+        if (await isValidFile(candidate)) return candidate!;
+      }
+      return null;
+    };
+    const existingLrcPath = await findValidFile([existingLyrics?.lrcPath, lrcPath]);
+    const existingElrcPath = await findValidFile([existingLyrics?.elrcPath, elrcPath]);
+    const existingLrcValid = !!existingLrcPath;
+    const existingElrcValid = !!existingElrcPath;
+    const targetLrcPath = existingLrcPath || lrcPath;
+    const targetElrcPath = existingElrcPath || elrcPath;
 
     const leadInMs = await getElrcLineLeadInMsFromDb();
     const result = await fetchSongDualLyrics(song.title, song.artist || '', song.album || undefined, song.duration || undefined, {
