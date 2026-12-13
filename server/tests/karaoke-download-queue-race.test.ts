@@ -51,6 +51,8 @@ let hostToken: string;
 let libId: number;
 let libDir: string;
 let createdTempLibDir = false;
+let createdTempLibRow = false;
+let originalLibPath: string | null = null;
 let readyLibSongId: number;
 const createdSessionIds: string[] = [];
 const createdSongIds: number[] = [];
@@ -146,17 +148,25 @@ test('Setup karaoke Download & Queue race test harness', async () => {
     { expiresIn: '2h' }
   );
 
-  // Never reuse an arbitrary library row from the shared test database: it may
-  // point at a non-writable placeholder such as /test/path. Each run owns its
-  // isolated library directory and removes its row during teardown.
+  // The karaoke route selects the first configured library. Give that row
+  // a private writable path for this test run, then restore it during teardown.
+  // This avoids relying on stale fixture paths such as /test/path.
   libDir = path.resolve(process.cwd(), 'data', `race_test_lib_${process.pid}_${Date.now()}`);
   fs.mkdirSync(libDir, { recursive: true });
   createdTempLibDir = true;
-  const insLib = await db.insert(libraries).values({
-    name: `Race Test Library ${Date.now()}`,
-    path: libDir,
-  }).returning();
-  libId = insLib[0].id;
+  const existingLibs = await db.select().from(libraries).limit(1);
+  if (existingLibs.length > 0) {
+    libId = existingLibs[0].id;
+    originalLibPath = existingLibs[0].path;
+    await db.update(libraries).set({ path: libDir }).where(eq(libraries.id, libId));
+  } else {
+    const insLib = await db.insert(libraries).values({
+      name: `Race Test Library ${Date.now()}`,
+      path: libDir,
+    }).returning();
+    libId = insLib[0].id;
+    createdTempLibRow = true;
+  }
 
   const fallbackSongPath = path.join(libDir, 'Race Ready Artist', 'Race Ready Artist - Ready Song.mp3');
   createdDirs.push(path.dirname(fallbackSongPath));
@@ -1414,8 +1424,10 @@ test('Teardown karaoke Download & Queue race test harness', async () => {
   for (const artistId of createdArtistIds) {
     await db.delete(artists).where(eq(artists.id, artistId));
   }
-  if (libId) {
+  if (createdTempLibRow && libId) {
     await db.delete(libraries).where(eq(libraries.id, libId));
+  } else if (libId && originalLibPath !== null) {
+    await db.update(libraries).set({ path: originalLibPath }).where(eq(libraries.id, libId));
   }
   if (createdTempLibDir && libDir && fs.existsSync(libDir)) {
     fs.rmSync(libDir, { recursive: true, force: true });
