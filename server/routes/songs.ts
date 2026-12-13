@@ -772,8 +772,10 @@ router.post('/:id/lyrics/refetch', async (req: AuthenticatedRequest, res: any) =
     const song = songRows[0];
     const audioPath = song.audioPath || song.instrumentalPath;
     if (!audioPath) return res.status(400).json({ error: 'Song has no audio path associated' });
+    if (!fs.existsSync(audioPath)) return res.status(404).json({ error: 'Song audio file not found' });
 
     const dir = path.dirname(audioPath);
+    if (!fs.existsSync(dir)) return res.status(404).json({ error: 'Song music folder not found' });
     const audioExt = path.extname(audioPath);
     const audioBase = path.basename(audioPath, audioExt);
     const cleanBase = audioBase.replace(/\s*\((instrumental|karaoke|vocals|backing version|backing)\)\s*/gi, '').trim();
