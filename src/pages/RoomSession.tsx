@@ -124,6 +124,9 @@ export default function RoomSession() {
   const [lrcOffset, setLrcOffset] = useState<number>(0); // in ms
   const [elrcOffset, setElrcOffset] = useState<number>(0); // in ms
   const [lyrics, setLyrics] = useState<LyricLine[]>([]);
+  const [lyricsRefetching, setLyricsRefetching] = useState(false);
+  const [lyricsRefetchMessage, setLyricsRefetchMessage] = useState('');
+  const [lyricsReloadToken, setLyricsReloadToken] = useState(0);
   const [lyricsSettings, setLyricsSettings] = useState<LyricsAppearanceSettings>(() => {
     return getLyricsSettings();
   });
@@ -1338,6 +1341,7 @@ export default function RoomSession() {
 
     // Reset lyrics, calibration mode, and previous audio error upon song switch
     setLyrics([]);
+    setLyricsRefetchMessage('');
     setIsCalibratingOffset(false);
     setAudioError(null);
     setArtworkFailed(false);
@@ -1397,7 +1401,32 @@ export default function RoomSession() {
     return () => {
       isCancelled = true;
     };
-  }, [currentSong?.songId]);
+  }, [currentSong?.songId, lyricsReloadToken]);
+
+  const handleRefetchRoomLyrics = async () => {
+    if (!currentSong?.songId || lyricsRefetching || !isHost) return;
+    setLyricsRefetching(true);
+    setLyricsRefetchMessage('');
+    try {
+      const response = await fetch(`/api/songs/${currentSong.songId}/lyrics/refetch`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || 'Could not refetch lyrics');
+      if (result.found) {
+        setLyricsReloadToken((value) => value + 1);
+        setLyricsRefetchMessage('Lyrics found. Loading…');
+      } else {
+        setLyricsRefetchMessage('No lyrics found this time. You can try again later.');
+      }
+    } catch (error) {
+      setLyricsRefetchMessage(error instanceof Error ? error.message : 'Could not refetch lyrics');
+    } finally {
+      setLyricsRefetching(false);
+    }
+  };
 
   // Load songs for song picker modal (guests only)
   useEffect(() => {
@@ -3426,6 +3455,20 @@ export default function RoomSession() {
                     <FileText className="w-4 h-4 text-zinc-500" />
                     <span>Instrumental / plain audio playback (No synchronized LRC lyrics available)</span>
                   </div>
+                  {isHost && (
+                    <div className="mt-4 flex flex-col items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleRefetchRoomLyrics()}
+                        disabled={lyricsRefetching}
+                        className="inline-flex items-center gap-2 rounded-xl border border-[#F472B6]/40 bg-[#F472B6]/10 px-4 py-2.5 text-sm font-bold text-pink-100 transition-colors hover:bg-[#F472B6]/20 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <RefreshCw className={`h-4 w-4 ${lyricsRefetching ? 'animate-spin' : ''}`} />
+                        {lyricsRefetching ? 'Refetching Lyrics…' : 'Refetch Lyrics'}
+                      </button>
+                      {lyricsRefetchMessage ? <p className="max-w-sm text-xs text-zinc-400" role="status">{lyricsRefetchMessage}</p> : null}
+                    </div>
+                  )}
                 </div>
               )
             ) : (
