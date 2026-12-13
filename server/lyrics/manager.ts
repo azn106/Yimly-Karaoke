@@ -4,12 +4,14 @@ import { fetchMusixmatchLyrics, fetchMusixmatchStandardLrc } from './musixmatchA
 import { fetchNeteaseLyrics } from './netease.js';
 import { fetchQQMusicLyrics } from './qqmusic.js';
 import { fetchKugouLyrics } from './kugou.js';
+import { fetchLrclibLyrics } from './lrclibAdapter.js';
 
 export const DEFAULT_PROVIDER_ORDER: LyricProviderId[] = [
   'netease',
   'qqmusic',
   'kugou',
   'musixmatch',
+  'lrclib',
 ];
 
 export const PROVIDER_DISPLAY_NAMES: Record<LyricProviderId, string> = {
@@ -17,6 +19,7 @@ export const PROVIDER_DISPLAY_NAMES: Record<LyricProviderId, string> = {
   qqmusic: 'QQ Music (QRC)',
   kugou: 'Kugou (KRC)',
   musixmatch: 'Musixmatch (Richsync)',
+  lrclib: 'LRCLIB (Synced LRC)',
 };
 
 export function getActiveProviderList(): LyricProviderId[] {
@@ -25,7 +28,7 @@ export function getActiveProviderList(): LyricProviderId[] {
     const configured = (settings.lyrics as any)?.providers;
     if (Array.isArray(configured) && configured.length > 0) {
       return configured.filter((p): p is LyricProviderId =>
-        ['netease', 'qqmusic', 'kugou', 'musixmatch'].includes(p)
+        ['netease', 'qqmusic', 'kugou', 'musixmatch', 'lrclib'].includes(p)
       );
     }
   } catch {}
@@ -264,6 +267,26 @@ export async function fetchSongDualLyrics(
             log(`[LyricEngine] Musixmatch provided standard line-synced LRC (${lines.length} lines).`);
           }
         }
+      } else if (provider === 'lrclib') {
+        if (needLrc) {
+          const lrclibRes = await fetchLrclibLyrics(title, artist, fetchOpts);
+          if (lrclibRes.success && lrclibRes.lrc) {
+            const lines = lrclibRes.lrc.split('\n').filter(Boolean);
+            result.lrcResult = {
+              lrc: lrclibRes.lrc,
+              source: 'lrclib',
+              format: 'LRC',
+              lineCount: lines.length,
+              trackTitle: lrclibRes.trackTitle,
+              trackArtist: lrclibRes.trackArtist,
+            };
+            stepInfo.lrcFound = true;
+            needLrc = false;
+            log(`[LyricEngine] LRCLIB provided standard line-synced LRC (${lines.length} lines).`);
+          } else if (lrclibRes.error) {
+            stepInfo.error = lrclibRes.error;
+          }
+        }
       }
     } catch (err: any) {
       stepInfo.error = err.message;
@@ -318,9 +341,11 @@ export async function fetchUnifiedElrc(
         result = await fetchKugouLyrics(title, artist, fetchOpts);
       } else if (provider === 'musixmatch') {
         result = await fetchMusixmatchLyrics(title, artist, fetchOpts);
+      } else if (provider === 'lrclib') {
+        result = await fetchLrclibLyrics(title, artist, fetchOpts);
       }
 
-      if (result && result.success && result.elrc) {
+      if (result && result.success && (result.elrc || (provider === 'lrclib' && result.lrc))) {
         log(`[LyricEngine] SUCCESS! Satisfied by ${PROVIDER_DISPLAY_NAMES[provider]} (${result.format}).`);
         return result;
       } else {
@@ -377,6 +402,8 @@ export async function fetchUnifiedLrc(
         result = await fetchKugouLyrics(title, artist, fetchOpts);
       } else if (provider === 'musixmatch') {
         result = await fetchMusixmatchStandardLrc(title, artist, fetchOpts);
+      } else if (provider === 'lrclib') {
+        result = await fetchLrclibLyrics(title, artist, fetchOpts);
       }
 
       if (result && result.success && result.lrc) {

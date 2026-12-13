@@ -9,6 +9,7 @@ import {
   FetchLyricOptions,
   MIN_MATCH_SCORE,
   isValidFineGrainedPayload,
+  buildApiSearchQueries,
 } from './types.js';
 
 const EAPI_KEY = Buffer.from('e82ckenh8dichen8', 'utf8');
@@ -191,58 +192,59 @@ export async function fetchNeteaseLyrics(
     osver: 'Microsoft-Windows-10--build-22000-64bit',
   });
 
-  // Sanitize query by removing raw semicolons and extra noise
-  const sanitizedArtist = artist.replace(/;/g, ' ').replace(/\s+/g, ' ').trim();
-  const sanitizedTitle = title.replace(/\s*[\(\[](?:feat\.?|ft\.?|featuring|with)[\s\S]*?[\)\]]/gi, '').trim();
-  const query = `${sanitizedArtist} ${sanitizedTitle}`.trim() || `${artist} ${title}`.trim();
-  log(`[NetEase] Searching for "${query}" (EAPI)...`);
-
-  const searchParams = {
-    keyword: query,
-    scene: 'NORMAL',
-    needCorrect: 'true',
-    limit: '8',
-    offset: '0',
-    e_r: true,
-    header,
-  };
-
   try {
-    const searchBody = eapiEncrypt('/api/search/song/list/page', searchParams);
-    const searchRes = await fetch('https://interface.music.163.com/eapi/search/song/list/page', {
-      method: 'POST',
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/3.1.3.203419',
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'Cookie': `os=pc; deviceId=${deviceId}; appver=3.1.3.203419`,
-      },
-      body: searchBody,
-      signal: AbortSignal.timeout(8000),
-    });
+    const queries = buildApiSearchQueries(title, artist);
+  let resources: any[] = [];
 
-    if (!searchRes.ok) {
-      return {
-        success: false,
-        source: 'netease',
-        format: 'YRC',
-        error: `NetEase search HTTP error: ${searchRes.status}`,
-      };
+  for (const q of queries) {
+    log(`[NetEase] Searching for "${q}" (EAPI)...`);
+    const searchParams = {
+      keyword: q,
+      scene: 'NORMAL',
+      needCorrect: 'true',
+      limit: '10',
+      offset: '0',
+      e_r: true,
+      header,
+    };
+
+    try {
+      const searchBody = eapiEncrypt('/api/search/song/list/page', searchParams);
+      const searchRes = await fetch('https://interface.music.163.com/eapi/search/song/list/page', {
+        method: 'POST',
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/3.1.3.203419',
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Cookie': `os=pc; deviceId=${deviceId}; appver=3.1.3.203419`,
+        },
+        body: searchBody,
+        signal: AbortSignal.timeout(6000),
+      });
+
+      if (searchRes.ok) {
+        const searchBuf = Buffer.from(await searchRes.arrayBuffer());
+        const searchData = eapiDecrypt(searchBuf);
+        const resList = searchData?.data?.resources || [];
+        if (resList.length > 0) {
+          resources = resList;
+          break;
+        }
+      }
+    } catch (err: any) {
+      log(`[NetEase] Search query "${q}" failed: ${err.message}`);
     }
+  }
 
-    const searchBuf = Buffer.from(await searchRes.arrayBuffer());
-    const searchData = eapiDecrypt(searchBuf);
-
-    const resources = searchData?.data?.resources || [];
-    if (resources.length === 0) {
-      log(`[NetEase] No songs found matching "${query}".`);
-      return {
-        success: false,
-        source: 'netease',
-        format: 'YRC',
-        error: 'No matching tracks found on NetEase',
-      };
-    }
+  if (resources.length === 0) {
+    log(`[NetEase] No songs found across all search queries.`);
+    return {
+      success: false,
+      source: 'netease',
+      format: 'YRC',
+      error: 'No matching tracks found on NetEase',
+    };
+  }
 
     // Rank candidates
     interface Candidate {

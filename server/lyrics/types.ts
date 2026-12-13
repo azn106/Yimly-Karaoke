@@ -1,4 +1,4 @@
-export type LyricProviderId = 'musixmatch' | 'netease' | 'qqmusic' | 'kugou';
+export type LyricProviderId = 'musixmatch' | 'netease' | 'qqmusic' | 'kugou' | 'lrclib';
 
 export type LyricFormat = 'Richsync' | 'YRC' | 'QRC' | 'KRC' | 'LRC';
 
