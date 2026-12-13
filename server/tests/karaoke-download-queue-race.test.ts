@@ -146,21 +146,17 @@ test('Setup karaoke Download & Queue race test harness', async () => {
     { expiresIn: '2h' }
   );
 
-  const existingLibs = await db.select().from(libraries).limit(1);
-  if (existingLibs.length > 0) {
-    libId = existingLibs[0].id;
-    libDir = existingLibs[0].path;
-    fs.mkdirSync(libDir, { recursive: true });
-  } else {
-    libDir = path.resolve(process.cwd(), 'data', `race_test_lib_${Date.now()}`);
-    fs.mkdirSync(libDir, { recursive: true });
-    createdTempLibDir = true;
-    const insLib = await db.insert(libraries).values({
-      name: 'Race Test Library',
-      path: libDir,
-    }).returning();
-    libId = insLib[0].id;
-  }
+  // Never reuse an arbitrary library row from the shared test database: it may
+  // point at a non-writable placeholder such as /test/path. Each run owns its
+  // isolated library directory and removes its row during teardown.
+  libDir = path.resolve(process.cwd(), 'data', `race_test_lib_${process.pid}_${Date.now()}`);
+  fs.mkdirSync(libDir, { recursive: true });
+  createdTempLibDir = true;
+  const insLib = await db.insert(libraries).values({
+    name: `Race Test Library ${Date.now()}`,
+    path: libDir,
+  }).returning();
+  libId = insLib[0].id;
 
   const fallbackSongPath = path.join(libDir, 'Race Ready Artist', 'Race Ready Artist - Ready Song.mp3');
   createdDirs.push(path.dirname(fallbackSongPath));
@@ -1417,6 +1413,9 @@ test('Teardown karaoke Download & Queue race test harness', async () => {
   }
   for (const artistId of createdArtistIds) {
     await db.delete(artists).where(eq(artists.id, artistId));
+  }
+  if (libId) {
+    await db.delete(libraries).where(eq(libraries.id, libId));
   }
   if (createdTempLibDir && libDir && fs.existsSync(libDir)) {
     fs.rmSync(libDir, { recursive: true, force: true });
