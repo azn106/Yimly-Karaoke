@@ -7,7 +7,9 @@ import { db } from '../db/index.js';
 import { downloadJobs, downloadTrackJobs, libraries, queueItems, playlists, playlistSongs, songs, songVerifiedSources, artists } from '../db/schema.js';
 import { eq, and, asc, inArray, sql, ne } from 'drizzle-orm';
 import { scanLibrary } from './scanner.js';
-import { fetchLyrics, saveLrcSidecar, stripLrcTimestamps } from './lyrics.js';
+import { stripLrcTimestamps } from './lyrics.js';
+import { fetchSongDualLyrics } from '../lyrics/manager.js';
+import { getElrcLineLeadInMsFromDb } from '../karaoke-sync-config.js';
 import { matchSpotifyTrackToYouTube } from './youtube-matcher.js';
 import { isPreviewMode, simulateDownload } from './preview-mode.js';
 import { validateAndCanonicalizeYouTubeUrl, isValidArtworkUrl } from './url-validator.js';
@@ -1202,6 +1204,7 @@ export class DownloadQueueManager {
     const artistDir = path.join(job.libraryPath, safeArtist);
     const finalDestFile = path.join(artistDir, `${baseFilename}.${formatExt}`);
     const finalDestLrc = path.join(artistDir, `${baseFilename}.lrc`);
+    const finalDestElrc = path.join(artistDir, `${baseFilename}.elrc.lrc`);
 
     // 2. Duplicate protection: Check if file already exists on disk
     try {
@@ -1210,19 +1213,6 @@ export class DownloadQueueManager {
         if (stats.size > 1024) {
           console.log(`[Downloader] Skipped duplicate track: "${track.artist} - ${track.title}" already exists at ${finalDestFile}`);
           
-          // If lyrics sidecar missing, attempt quick fetch
-          if (job.downloadLyrics && !fs.existsSync(finalDestLrc)) {
-            try {
-              const lyricsResult = await fetchLyrics(
-                { title: track.title, artist: track.artist, album: track.album, duration: track.duration || undefined },
-                job.lyricsProviders || ['lrclib']
-              );
-              if (lyricsResult?.synced) {
-                saveLrcSidecar(finalDestFile, lyricsResult.synced);
-              }
-            } catch {}
-          }
-
           if (isCancelledJob(job)) {
             track.status = 'failed';
             track.progress = 0;
@@ -1360,14 +1350,18 @@ export class DownloadQueueManager {
         track.progress = 35;
         await this.persistTrackUpdate(track);
 
-        // In parallel, start fetching lyrics if requested
-        let lyricsPromise: Promise<any> | null = null;
-        if (job.downloadLyrics) {
-          lyricsPromise = fetchLyrics(
-            { title: track.title, artist: track.artist, album: track.album, duration: track.duration || undefined },
-            job.lyricsProviders || ['lrclib']
-          ).catch(() => null);
-        }
+        // Start the comprehensive LRC + eLRC provider cascade alongside the audio download.
+        // This is the single automatic lyrics lookup; no separate LRCLIB-only fetch runs.
+        const lyricsPromise = (async () => {
+          const leadInMs = await getElrcLineLeadInMsFromDb();
+          return fetchSongDualLyrics(track.title, track.artist, track.album, track.duration || undefined, {
+            leadInMs,
+            onLog: (msg) => console.log(`[Downloader Lyric] ${msg}`),
+          });
+        })().catch((err) => {
+          console.warn(`[Downloader] Comprehensive lyrics lookup failed for "${track.title}":`, err);
+          return null;
+        });
 
         const possibleExtensions = ['mp3', 'm4a', 'flac', 'wav', 'opus', 'webm', 'ogg'];
 
@@ -1414,17 +1408,14 @@ export class DownloadQueueManager {
         await this.persistTrackUpdate(track);
 
         // Await lyrics fetch if started
-        let lyricsResult: any = null;
-        if (lyricsPromise) {
-          try {
-            lyricsResult = await lyricsPromise;
-          } catch {}
-        }
+        const lyricsResult = await lyricsPromise;
 
         // Embed ID3 Tags if mp3
         if (job.embedMetadata && (downloadedAudioPath.endsWith('.mp3') || formatExt === 'mp3')) {
           try {
-            const plainText = lyricsResult?.plain || (lyricsResult?.synced ? stripLrcTimestamps(lyricsResult.synced) : undefined);
+            const plainText = lyricsResult?.lrcResult?.lrc
+              ? stripLrcTimestamps(lyricsResult.lrcResult.lrc)
+              : undefined;
             const tags: NodeID3.Tags = {
               title: track.title,
               artist: getCreditedArtists(track.artist, track.artists).join('; '),
@@ -1523,9 +1514,14 @@ export class DownloadQueueManager {
           return;
         }
 
-        // Save LRC sidecar if lyrics available
-        if (lyricsResult?.synced) {
-          saveLrcSidecar(finalDestFile, lyricsResult.synced);
+        // Save each representation independently; never overwrite existing good lyrics.
+        if (lyricsResult?.lrcResult?.lrc && !fs.existsSync(finalDestLrc)) {
+          await fs.promises.writeFile(finalDestLrc, lyricsResult.lrcResult.lrc, 'utf-8');
+          console.log(`[Downloader] Saved LRC from ${lyricsResult.lrcResult.source}`);
+        }
+        if (lyricsResult?.elrcResult?.elrc && !fs.existsSync(finalDestElrc)) {
+          await fs.promises.writeFile(finalDestElrc, lyricsResult.elrcResult.elrc, 'utf-8');
+          console.log(`[Downloader] Saved eLRC from ${lyricsResult.elrcResult.source}`);
         }
 
         // Clean up temp directory asynchronously
