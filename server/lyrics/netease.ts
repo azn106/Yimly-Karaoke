@@ -10,6 +10,7 @@ import {
   MIN_MATCH_SCORE,
   isValidFineGrainedPayload,
   buildApiSearchQueries,
+  stripTitleNoise,
 } from './types.js';
 
 const EAPI_KEY = Buffer.from('e82ckenh8dichen8', 'utf8');
@@ -194,59 +195,8 @@ export async function fetchNeteaseLyrics(
 
   try {
     const queries = buildApiSearchQueries(title, artist);
-  let resources: any[] = [];
+    const titleOnlyLower = stripTitleNoise(title).toLowerCase();
 
-  for (const q of queries) {
-    log(`[NetEase] Searching for "${q}" (EAPI)...`);
-    const searchParams = {
-      keyword: q,
-      scene: 'NORMAL',
-      needCorrect: 'true',
-      limit: '10',
-      offset: '0',
-      e_r: true,
-      header,
-    };
-
-    try {
-      const searchBody = eapiEncrypt('/api/search/song/list/page', searchParams);
-      const searchRes = await fetch('https://interface.music.163.com/eapi/search/song/list/page', {
-        method: 'POST',
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/3.1.3.203419',
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'Cookie': `os=pc; deviceId=${deviceId}; appver=3.1.3.203419`,
-        },
-        body: searchBody,
-        signal: AbortSignal.timeout(6000),
-      });
-
-      if (searchRes.ok) {
-        const searchBuf = Buffer.from(await searchRes.arrayBuffer());
-        const searchData = eapiDecrypt(searchBuf);
-        const resList = searchData?.data?.resources || [];
-        if (resList.length > 0) {
-          resources = resList;
-          break;
-        }
-      }
-    } catch (err: any) {
-      log(`[NetEase] Search query "${q}" failed: ${err.message}`);
-    }
-  }
-
-  if (resources.length === 0) {
-    log(`[NetEase] No songs found across all search queries.`);
-    return {
-      success: false,
-      source: 'netease',
-      format: 'YRC',
-      error: 'No matching tracks found on NetEase',
-    };
-  }
-
-    // Rank candidates
     interface Candidate {
       id: number;
       name: string;
@@ -256,43 +206,114 @@ export async function fetchNeteaseLyrics(
       reason: string;
     }
 
-    const candidates: Candidate[] = [];
+    const candidateMap = new Map<number, Candidate>();
+    let totalRawResults = 0;
+    let lastQueryError: string | null = null;
 
-    for (const res of resources) {
-      const song = res?.baseInfo?.simpleSongData;
-      if (!song || !song.id) continue;
+    for (const q of queries) {
+      const isTitleOnly = Boolean(artist.trim()) && q.toLowerCase() === titleOnlyLower;
+      if (isTitleOnly && candidateMap.size > 0) {
+        continue;
+      }
 
-      const songTitle = song.name || '';
-      const songArtists = Array.isArray(song.ar)
-        ? song.ar.map((a: any) => a.name).join(', ')
-        : '';
-      const durationSec = (song.dt || 0) / 1000;
+      log(`[NetEase] Searching for "${q}" (EAPI)...`);
+      const searchParams = {
+        keyword: q,
+        scene: 'NORMAL',
+        needCorrect: 'true',
+        limit: '10',
+        offset: '0',
+        e_r: true,
+        header,
+      };
 
-      const match = calculateMatchScore(
-        title,
-        artist,
-        songTitle,
-        songArtists,
-        options?.duration,
-        durationSec
-      );
-
-      if (match.durationPassed && match.isValid && match.score >= MIN_MATCH_SCORE) {
-        candidates.push({
-          id: song.id,
-          name: songTitle,
-          artists: songArtists,
-          durationSec,
-          score: match.score,
-          reason: match.reason,
+      try {
+        const searchBody = eapiEncrypt('/api/search/song/list/page', searchParams);
+        const searchRes = await fetch('https://interface.music.163.com/eapi/search/song/list/page', {
+          method: 'POST',
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/3.1.3.203419',
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'Cookie': `os=pc; deviceId=${deviceId}; appver=3.1.3.203419`,
+          },
+          body: searchBody,
+          signal: AbortSignal.timeout(6000),
         });
+
+        if (!searchRes.ok) {
+          lastQueryError = `NetEase search HTTP error: ${searchRes.status}`;
+          log(`[NetEase] Search query "${q}" returned HTTP ${searchRes.status}; continuing.`);
+          continue;
+        }
+
+        const searchBuf = Buffer.from(await searchRes.arrayBuffer());
+        const searchData = eapiDecrypt(searchBuf);
+        const resList = searchData?.data?.resources || [];
+        totalRawResults += resList.length;
+
+        if (resList.length === 0) {
+          continue;
+        }
+
+        for (const res of resList) {
+          const song = res?.baseInfo?.simpleSongData;
+          if (!song || !song.id) continue;
+
+          const songTitle = song.name || '';
+          const songArtists = Array.isArray(song.ar)
+            ? song.ar.map((a: any) => a.name).join(', ')
+            : '';
+          const durationSec = (song.dt || 0) / 1000;
+
+          const match = calculateMatchScore(
+            title,
+            artist,
+            songTitle,
+            songArtists,
+            options?.duration,
+            durationSec
+          );
+
+          if (match.durationPassed && match.isValid && match.score >= MIN_MATCH_SCORE) {
+            const existing = candidateMap.get(song.id);
+            if (!existing || match.score > existing.score) {
+              candidateMap.set(song.id, {
+                id: song.id,
+                name: songTitle,
+                artists: songArtists,
+                durationSec,
+                score: match.score,
+                reason: match.reason,
+              });
+            }
+          }
+        }
+
+        const bestScore = Array.from(candidateMap.values()).reduce((max, c) => Math.max(max, c.score), 0);
+        if (bestScore >= 90) {
+          break;
+        }
+      } catch (err: any) {
+        lastQueryError = err.message || 'Search query failed';
+        log(`[NetEase] Search query "${q}" failed: ${err.message}`);
       }
     }
 
-    candidates.sort((a, b) => b.score - a.score);
+    if (totalRawResults === 0) {
+      log(`[NetEase] No songs found across all search queries.`);
+      return {
+        success: false,
+        source: 'netease',
+        format: 'YRC',
+        error: lastQueryError || 'No matching tracks found on NetEase',
+      };
+    }
+
+    const candidates = Array.from(candidateMap.values()).sort((a, b) => b.score - a.score);
 
     if (candidates.length === 0) {
-      log(`[NetEase] Found ${resources.length} results, but none satisfied duration/metadata thresholds.`);
+      log(`[NetEase] Found ${totalRawResults} results across queries, but none satisfied duration/metadata thresholds.`);
       return {
         success: false,
         source: 'netease',
@@ -300,6 +321,8 @@ export async function fetchNeteaseLyrics(
         error: 'No candidate satisfied duration tolerance and metadata score',
       };
     }
+
+    let bestLrcFallback: RawLyricResult | null = null;
 
     // Try up to top 3 candidates for YRC
     for (let i = 0; i < Math.min(3, candidates.length); i++) {
@@ -360,7 +383,7 @@ export async function fetchNeteaseLyrics(
       }
 
       // Check standard LRC fallback from NetEase if YRC not present
-      if (lyricData?.lrc?.lyric && typeof lyricData.lrc.lyric === 'string') {
+      if (!bestLrcFallback && lyricData?.lrc?.lyric && typeof lyricData.lrc.lyric === 'string') {
         const lrcText = formatNeteaseLrc(lyricData.lrc.lyric.trim());
         const validLines = lrcText.split('\n').filter(l => {
           const content = l.replace(/^\[\d+:\d+(?:\.\d+)?\]/, '').trim();
@@ -369,7 +392,7 @@ export async function fetchNeteaseLyrics(
 
         if (validLines.length >= 3) {
           log(`[NetEase] Candidate #${i + 1} has line-synced LRC only (${validLines.length} valid lyric lines, no YRC).`);
-          return {
+          bestLrcFallback = {
             success: true,
             source: 'netease',
             format: 'LRC',
@@ -380,6 +403,10 @@ export async function fetchNeteaseLyrics(
           };
         }
       }
+    }
+
+    if (bestLrcFallback) {
+      return bestLrcFallback;
     }
 
     return {

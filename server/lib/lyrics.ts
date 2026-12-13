@@ -9,6 +9,13 @@
 
 import fs from 'fs';
 import path from 'path';
+import {
+  calculateMatchScore,
+  cleanTitle,
+  isSubstantiveLrc,
+  normalizeText,
+  stripTitleNoise,
+} from '../lyrics/types.js';
 
 export const LRCLIB_BASE = 'https://lrclib.net/api';
 export const USER_AGENT = 'Downtify (https://github.com/henriquesebastiao/downtify)';
@@ -91,38 +98,269 @@ export function stripLrcTimestamps(synced: string): string {
     .join('\n');
 }
 
-/**
- * Fetch lyrics from LRCLIB using exact match (/get) with optional search fallback.
- */
-async function fetchLrclib(song: SongLyricsQuery): Promise<Lyrics | null> {
-  let primaryArtist = '';
+const VARIANT_QUALIFIER_PATTERNS: Array<{ label: string; regex: RegExp }> = [
+  { label: 'live', regex: /\b(live|unplugged|acoustic session)\b/i },
+  { label: 'acoustic', regex: /\bacoustic\b/i },
+  { label: 'remix', regex: /\b(remix|rework|vip|club mix|radio mix|dub mix)\b/i },
+  { label: 'karaoke', regex: /\bkaraoke\b/i },
+  { label: 'cover', regex: /\bcover\b/i },
+  { label: 'tribute', regex: /\btribute\b/i },
+  { label: 'instrumental', regex: /\binstrumental\b/i },
+  { label: 'sped up', regex: /\b(sped up|speed up|nightcore)\b/i },
+  { label: 'slowed', regex: /\b(slowed|reverb)\b/i },
+  { label: 'demo', regex: /\bdemo\b/i },
+  { label: 'mashup', regex: /\bmashup\b/i },
+];
+
+export interface LrclibDetailedResult {
+  plain: string | null;
+  synced: string | null;
+  id?: number;
+  trackName?: string;
+  artistName?: string;
+  albumName?: string;
+  durationSec?: number;
+  matchedBy?: 'exact_get' | 'relaxed_get' | 'search';
+  rejections: string[];
+  error?: string;
+}
+
+interface EvaluatedLrclibCandidate {
+  id?: number;
+  trackName: string;
+  artistName: string;
+  albumName?: string;
+  durationSec?: number;
+  plain: string | null;
+  synced: string | null;
+  rankScore: number;
+  baseScore: number;
+  exactTitle: boolean;
+  exactArtist: boolean;
+}
+
+function extractPrimaryArtist(song: SongLyricsQuery): string {
   if (Array.isArray(song.artists) && song.artists.length > 0) {
-    primaryArtist = song.artists[0];
-  } else if (typeof song.artists === 'string' && song.artists) {
-    primaryArtist = song.artists.split(/[,/;&]|feat\.|ft\./i)[0].trim();
-  } else if (song.artist) {
-    primaryArtist = song.artist.split(/[,/;&]|feat\.|ft\./i)[0].trim();
+    return String(song.artists[0] || '').trim();
+  }
+  const raw = typeof song.artists === 'string' && song.artists ? song.artists : (song.artist || '');
+  return raw.split(/[,/;&、]|feat\.|ft\.|featuring/i)[0].trim();
+}
+
+function extractFullArtistQuery(song: SongLyricsQuery): string {
+  if (Array.isArray(song.artists) && song.artists.length > 0) {
+    return song.artists.map(a => String(a || '').trim()).filter(Boolean).join(', ');
+  }
+  if (typeof song.artists === 'string' && song.artists.trim()) {
+    return song.artists.trim();
+  }
+  return (song.artist || '').trim();
+}
+
+function findUnrequestedVariantQualifier(
+  queryTitle: string,
+  candTitle: string,
+  candArtist: string,
+  candAlbum?: string
+): string | null {
+  const qNorm = normalizeText(queryTitle);
+  const candText = `${normalizeText(candTitle)} ${normalizeText(candArtist)}`;
+  const albumNorm = normalizeText(candAlbum || '');
+
+  for (const { label, regex } of VARIANT_QUALIFIER_PATTERNS) {
+    const inQuery = regex.test(qNorm);
+    if (inQuery) continue;
+
+    if (regex.test(candText)) {
+      return label;
+    }
+    // Check album specifically for live/karaoke/tribute/cover recordings
+    if ((label === 'live' || label === 'karaoke' || label === 'tribute' || label === 'cover') && regex.test(albumNorm)) {
+      return label;
+    }
+  }
+  return null;
+}
+
+function evaluateLrclibCandidate(
+  record: any,
+  queryTitle: string,
+  queryArtist: string,
+  queryAlbum: string | undefined,
+  queryDuration: number | undefined,
+  requireSynced: boolean
+): { candidate?: EvaluatedLrclibCandidate; rejection?: string } {
+  if (!record || typeof record !== 'object') {
+    return { rejection: 'Empty candidate record' };
   }
 
-  const title = (song.title || '').trim();
-  if (!title || !primaryArtist) {
-    return null;
+  const candTitle = String(record.trackName || record.name || '').trim();
+  const candArtist = String(record.artistName || '').trim();
+  const candAlbum = typeof record.albumName === 'string' ? record.albumName.trim() : undefined;
+  const candDuration =
+    typeof record.duration === 'number' && Number.isFinite(record.duration) && record.duration > 0
+      ? record.duration
+      : Number(record.duration) > 0
+        ? Number(record.duration)
+        : undefined;
+  const label = `"${candTitle || '?'}" by "${candArtist || '?'}"${candDuration ? ` (${Math.round(candDuration)}s)` : ''}`;
+
+  if (record.instrumental === true) {
+    return { rejection: `${label}: Track marked as instrumental` };
   }
 
-  const cleanTitle = title.replace(/\s*\((?:official\s*(?:video|audio|music video)|audio|lyrics|lyric video|hd|4k|remastered)\)\s*/gi, '').trim() || title;
+  if (!candTitle || !candArtist) {
+    return { rejection: `${label}: Missing trackName or artistName` };
+  }
 
-  // 1. First attempt: exact /get with track_name, artist_name, album, duration
+  let synced = typeof record.syncedLyrics === 'string' ? record.syncedLyrics.trim() || null : null;
+  const plain = typeof record.plainLyrics === 'string' ? record.plainLyrics.trim() || null : null;
+
+  if (synced && (!isLrcContentValid(synced) || !isSubstantiveLrc(synced))) {
+    synced = null;
+  }
+
+  if (requireSynced && !synced) {
+    return {
+      rejection: plain
+        ? `${label}: Plain lyrics only (no valid substantive syncedLyrics)`
+        : `${label}: No valid syncedLyrics`,
+    };
+  }
+
+  if (!synced && !plain) {
+    return { rejection: `${label}: Empty plainLyrics and syncedLyrics` };
+  }
+
+  const variant = findUnrequestedVariantQualifier(queryTitle, candTitle, candArtist, candAlbum);
+  if (variant) {
+    return { rejection: `${label}: Unrequested version qualifier "${variant}"` };
+  }
+
+  const match = calculateMatchScore(
+    queryTitle,
+    queryArtist,
+    candTitle,
+    candArtist,
+    queryDuration,
+    candDuration
+  );
+
+  if (!match.durationPassed || !match.isValid) {
+    return { rejection: `${label}: ${match.reason}` };
+  }
+
+  if (match.score < 60 || match.titleScore < 60 || match.artistScore < 50) {
+    return {
+      rejection: `${label}: Metadata score below LRCLIB threshold (overall=${match.score}, title=${match.titleScore}%, artist=${match.artistScore}%)`,
+    };
+  }
+
+  const qTitleNorm = normalizeText(queryTitle);
+  const cTitleNorm = normalizeText(candTitle);
+  const qArtistNorm = normalizeText(queryArtist);
+  const cArtistNorm = normalizeText(candArtist);
+
+  const exactTitle = Boolean(qTitleNorm && cTitleNorm && qTitleNorm === cTitleNorm);
+  const exactArtist = Boolean(qArtistNorm && cArtistNorm && qArtistNorm === cArtistNorm);
+
+  let rankScore = match.score;
+  if (exactTitle) {
+    rankScore += 12;
+  } else if (cleanTitle(candTitle) === cleanTitle(queryTitle)) {
+    rankScore += 6;
+  }
+
+  if (exactArtist) {
+    rankScore += 10;
+  }
+
+  if (synced) {
+    rankScore += 5;
+  }
+
+  if (queryAlbum && candAlbum) {
+    const qAlb = cleanTitle(queryAlbum);
+    const cAlb = cleanTitle(candAlbum);
+    if (qAlb && cAlb && qAlb === cAlb) {
+      rankScore += 6;
+    }
+  }
+
+  if (queryDuration && candDuration) {
+    const diff = Math.abs(queryDuration - candDuration);
+    rankScore += Math.max(0, 8 - diff * 2);
+  }
+
+  // Slight preference for clean studio entries without extra bracket/slash noise
+  if (!exactTitle && /[\[\(]/.test(candTitle) && !/[\[\(]/.test(queryTitle)) {
+    rankScore -= 5;
+  }
+  if (!exactArtist && /\//.test(candArtist) && !/\//.test(queryArtist)) {
+    rankScore -= 4;
+  }
+
+  return {
+    candidate: {
+      id: typeof record.id === 'number' ? record.id : undefined,
+      trackName: candTitle,
+      artistName: candArtist,
+      albumName: candAlbum,
+      durationSec: candDuration,
+      plain,
+      synced,
+      rankScore,
+      baseScore: match.score,
+      exactTitle,
+      exactArtist,
+    },
+  };
+}
+
+/**
+ * Detailed LRCLIB lookup with strict validation, candidate ranking, ambiguity rejection,
+ * and rejection diagnostics.
+ */
+export async function fetchLrclibDetailed(
+  song: SongLyricsQuery,
+  options?: {
+    requireSynced?: boolean;
+    onLog?: (msg: string) => void;
+  }
+): Promise<LrclibDetailedResult> {
+  const requireSynced = options?.requireSynced === true;
+  const log = options?.onLog || (() => {});
+  const rejections: string[] = [];
+
+  const primaryArtist = extractPrimaryArtist(song);
+  const fullArtist = extractFullArtistQuery(song) || primaryArtist;
+  const rawTitle = (song.title || '').trim();
+  const cleanQueryTitle = stripTitleNoise(rawTitle) || rawTitle;
+  const queryDuration = song.duration && Number(song.duration) > 0 ? Number(song.duration) : undefined;
+  const queryAlbum =
+    song.album &&
+    song.album.trim() &&
+    !song.album.toLowerCase().includes('unknown') &&
+    !song.album.toLowerCase().includes('single')
+      ? song.album.trim()
+      : undefined;
+
+  if (!rawTitle || !primaryArtist) {
+    return {
+      plain: null,
+      synced: null,
+      rejections: ['Missing title or artist'],
+      error: 'Missing title or artist for LRCLIB lookup',
+    };
+  }
+
+  // 1. Exact /get with track_name, artist_name, optional album & duration
   try {
     const params = new URLSearchParams();
-    params.set('track_name', cleanTitle);
+    params.set('track_name', cleanQueryTitle);
     params.set('artist_name', primaryArtist);
-    
-    if (song.album && song.album.trim() && !song.album.toLowerCase().includes('unknown') && !song.album.toLowerCase().includes('single')) {
-      params.set('album_name', song.album.trim());
-    }
-    if (song.duration && Number(song.duration) > 0) {
-      params.set('duration', String(Math.round(Number(song.duration))));
-    }
+    if (queryAlbum) params.set('album_name', queryAlbum);
+    if (queryDuration) params.set('duration', String(Math.round(queryDuration)));
 
     const url = `${LRCLIB_BASE}/get?${params.toString()}`;
     const response = await fetch(url, {
@@ -132,68 +370,185 @@ async function fetchLrclib(song: SongLyricsQuery): Promise<Lyrics | null> {
 
     if (response.status === 200) {
       const data = await response.json();
-      const plain = (data.plainLyrics || '').trim() || null;
-      const synced = (data.syncedLyrics || '').trim() || null;
-      if (plain || synced) {
-        return { plain, synced };
+      const evaluated = evaluateLrclibCandidate(data, rawTitle, fullArtist, queryAlbum, queryDuration, requireSynced);
+      if (evaluated.candidate) {
+        return {
+          plain: evaluated.candidate.plain,
+          synced: evaluated.candidate.synced,
+          id: evaluated.candidate.id,
+          trackName: evaluated.candidate.trackName,
+          artistName: evaluated.candidate.artistName,
+          albumName: evaluated.candidate.albumName,
+          durationSec: evaluated.candidate.durationSec,
+          matchedBy: 'exact_get',
+          rejections,
+        };
+      }
+      if (evaluated.rejection) {
+        rejections.push(`exact /get rejected: ${evaluated.rejection}`);
+        log(`[LRCLIB] Rejected exact /get candidate: ${evaluated.rejection}`);
       }
     }
   } catch (err: any) {
-    console.warn(`[LRCLIB] Exact query failed for "${title}" by "${primaryArtist}":`, err?.message || err);
+    const msg = err?.message || String(err);
+    rejections.push(`exact /get error: ${msg}`);
+    log(`[LRCLIB] Exact /get query failed for "${rawTitle}" by "${primaryArtist}": ${msg}`);
   }
 
-  // 2. Second attempt: /get without album/duration in case metadata fields mismatched
-  try {
-    const params = new URLSearchParams();
-    params.set('track_name', cleanTitle);
-    params.set('artist_name', primaryArtist);
+  // 2. Relaxed /get without album/duration ONLY still validates against queryDuration & metadata!
+  if (queryAlbum || queryDuration) {
+    try {
+      const params = new URLSearchParams();
+      params.set('track_name', cleanQueryTitle);
+      params.set('artist_name', primaryArtist);
 
-    const url = `${LRCLIB_BASE}/get?${params.toString()}`;
-    const response = await fetch(url, {
-      headers: { 'User-Agent': USER_AGENT },
-      signal: AbortSignal.timeout(8000),
-    });
+      const url = `${LRCLIB_BASE}/get?${params.toString()}`;
+      const response = await fetch(url, {
+        headers: { 'User-Agent': USER_AGENT },
+        signal: AbortSignal.timeout(8000),
+      });
 
-    if (response.status === 200) {
-      const data = await response.json();
-      const plain = (data.plainLyrics || '').trim() || null;
-      const synced = (data.syncedLyrics || '').trim() || null;
-      if (plain || synced) {
-        return { plain, synced };
-      }
-    }
-  } catch (err: any) {
-    console.warn(`[LRCLIB] Relaxed /get failed:`, err?.message || err);
-  }
-
-  // 3. Fallback: /search endpoint if exact match wasn't found
-  try {
-    const searchParams = new URLSearchParams();
-    searchParams.set('track_name', cleanTitle);
-    searchParams.set('artist_name', primaryArtist);
-
-    const searchUrl = `${LRCLIB_BASE}/search?${searchParams.toString()}`;
-    const searchRes = await fetch(searchUrl, {
-      headers: { 'User-Agent': USER_AGENT },
-      signal: AbortSignal.timeout(8000),
-    });
-
-    if (searchRes.status === 200) {
-      const results = await searchRes.json();
-      if (Array.isArray(results) && results.length > 0) {
-        // Pick best matching result that has synced or plain lyrics
-        const best = results.find((r: any) => Boolean(r.syncedLyrics || r.plainLyrics)) || results[0];
-        const plain = (best.plainLyrics || '').trim() || null;
-        const synced = (best.syncedLyrics || '').trim() || null;
-        if (plain || synced) {
-          return { plain, synced };
+      if (response.status === 200) {
+        const data = await response.json();
+        const evaluated = evaluateLrclibCandidate(data, rawTitle, fullArtist, queryAlbum, queryDuration, requireSynced);
+        if (evaluated.candidate) {
+          return {
+            plain: evaluated.candidate.plain,
+            synced: evaluated.candidate.synced,
+            id: evaluated.candidate.id,
+            trackName: evaluated.candidate.trackName,
+            artistName: evaluated.candidate.artistName,
+            albumName: evaluated.candidate.albumName,
+            durationSec: evaluated.candidate.durationSec,
+            matchedBy: 'relaxed_get',
+            rejections,
+          };
+        }
+        if (evaluated.rejection) {
+          rejections.push(`relaxed /get rejected: ${evaluated.rejection}`);
+          log(`[LRCLIB] Rejected relaxed /get candidate: ${evaluated.rejection}`);
         }
       }
+    } catch (err: any) {
+      const msg = err?.message || String(err);
+      rejections.push(`relaxed /get error: ${msg}`);
+      log(`[LRCLIB] Relaxed /get query failed: ${msg}`);
     }
-  } catch (searchErr: any) {
-    console.warn(`[LRCLIB] Search query fallback failed:`, searchErr?.message || searchErr);
   }
 
+  // 3. Fallback: /search endpoint with structured + query variants, full scoring, and ambiguity check
+  const searchUrls: string[] = [];
+  const structuredParams = new URLSearchParams();
+  structuredParams.set('track_name', cleanQueryTitle);
+  structuredParams.set('artist_name', primaryArtist);
+  searchUrls.push(`${LRCLIB_BASE}/search?${structuredParams.toString()}`);
+
+  const freeformParams = new URLSearchParams();
+  freeformParams.set('q', `${primaryArtist} ${cleanQueryTitle}`.trim());
+  searchUrls.push(`${LRCLIB_BASE}/search?${freeformParams.toString()}`);
+
+  const validMap = new Map<string, EvaluatedLrclibCandidate>();
+
+  for (let sIdx = 0; sIdx < searchUrls.length; sIdx++) {
+    // Only run freeform /search if structured /search yielded no valid candidate
+    if (sIdx > 0 && validMap.size > 0) {
+      break;
+    }
+
+    try {
+      const searchRes = await fetch(searchUrls[sIdx], {
+        headers: { 'User-Agent': USER_AGENT },
+        signal: AbortSignal.timeout(8000),
+      });
+
+      if (searchRes.status !== 200) {
+        rejections.push(`search[${sIdx}] HTTP ${searchRes.status}`);
+        continue;
+      }
+
+      const results = await searchRes.json();
+      if (!Array.isArray(results) || results.length === 0) {
+        continue;
+      }
+
+      for (const rec of results) {
+        const evaluated = evaluateLrclibCandidate(rec, rawTitle, fullArtist, queryAlbum, queryDuration, requireSynced);
+        if (evaluated.candidate) {
+          const c = evaluated.candidate;
+          const key = c.id !== undefined ? `id:${c.id}` : `${c.trackName}|${c.artistName}|${c.durationSec || 0}`;
+          const existing = validMap.get(key);
+          if (!existing || c.rankScore > existing.rankScore) {
+            validMap.set(key, c);
+          }
+        } else if (evaluated.rejection) {
+          rejections.push(evaluated.rejection);
+        }
+      }
+    } catch (searchErr: any) {
+      const msg = searchErr?.message || String(searchErr);
+      rejections.push(`search[${sIdx}] error: ${msg}`);
+      log(`[LRCLIB] Search query failed: ${msg}`);
+    }
+  }
+
+  const ranked = Array.from(validMap.values()).sort((a, b) => b.rankScore - a.rankScore);
+  if (ranked.length === 0) {
+    if (rejections.length > 0) {
+      log(`[LRCLIB] All candidates rejected (${rejections.slice(0, 5).join('; ')})`);
+    }
+    return {
+      plain: null,
+      synced: null,
+      rejections,
+      error: rejections[0] || 'No matching lyrics found on LRCLIB',
+    };
+  }
+
+  // Reject genuine ambiguity when no duration hint was supplied and top tied candidates
+  // represent clearly different recording lengths (> 15s apart) with equal rank.
+  if (!queryDuration && ranked.length >= 2) {
+    const top = ranked[0];
+    const runnerUp = ranked[1];
+    if (
+      top.rankScore - runnerUp.rankScore <= 2 &&
+      top.durationSec &&
+      runnerUp.durationSec &&
+      Math.abs(top.durationSec - runnerUp.durationSec) > 15
+    ) {
+      const reason = `Ambiguous LRCLIB candidates without duration hint: "${top.trackName}" (${Math.round(top.durationSec)}s) vs "${runnerUp.trackName}" (${Math.round(runnerUp.durationSec)}s)`;
+      rejections.push(reason);
+      log(`[LRCLIB] ${reason}`);
+      return {
+        plain: null,
+        synced: null,
+        rejections,
+        error: reason,
+      };
+    }
+  }
+
+  const winner = ranked[0];
+  return {
+    plain: winner.plain,
+    synced: winner.synced,
+    id: winner.id,
+    trackName: winner.trackName,
+    artistName: winner.artistName,
+    albumName: winner.albumName,
+    durationSec: winner.durationSec,
+    matchedBy: 'search',
+    rejections,
+  };
+}
+
+/**
+ * Fetch lyrics from LRCLIB using exact match (/get) with validated search fallback.
+ */
+async function fetchLrclib(song: SongLyricsQuery): Promise<Lyrics | null> {
+  const res = await fetchLrclibDetailed(song, { requireSynced: false });
+  if (res.plain || res.synced) {
+    return { plain: res.plain, synced: res.synced };
+  }
   return null;
 }
 

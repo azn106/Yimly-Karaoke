@@ -275,15 +275,24 @@ export function normalizeText(str: string): string {
 }
 
 /**
+ * Strips secondary bracketed/hyphenated noise from titles while preserving case and Unicode
+ */
+export function stripTitleNoise(title: string): string {
+  if (!title) return '';
+  const stripped = title
+    .replace(/\s*[\(\[](?:(?:\d{4}\s+)?(?:remastered|remaster)|feat\.?|ft\.?|featuring|with|radio edit|original mix|deluxe|bonus track|official|audio|video|music video|explicit|clean|anniversary|live|mono|stereo|album version|extended)[\s\S]*?[\)\]]/gi, '')
+    .replace(/\s*-\s*(?:(?:\d{4}\s+)?(?:remastered|remaster)|feat\.?|ft\.?|featuring|with|radio edit|original mix|deluxe|bonus track|official|audio|video|music video|explicit|clean|anniversary|live|mono|stereo|album version|extended)[\s\S]*$/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return stripped || title.trim();
+}
+
+/**
  * Strips secondary noise from titles (e.g. (feat. ...), [Explicit], etc.) for accurate matching
  */
 export function cleanTitle(title: string): string {
   if (!title) return '';
-  const stripped = title
-    .replace(/\s*[\(\[](?:feat\.?|ft\.?|featuring|with|remastered|remaster|radio edit|original mix|deluxe|bonus track|official|audio|video|music video|explicit|clean|anniversary|live|mono|stereo|album version|extended)[\s\S]*?[\)\]]/gi, '')
-    .replace(/\s*-\s*(?:feat\.?|ft\.?|featuring|with|remastered|remaster|radio edit|original mix|deluxe|bonus track|official|audio|video|music video|explicit|clean|anniversary|live|mono|stereo|album version|extended)[\s\S]*$/gi, '')
-    .trim();
-  return normalizeText(stripped || title);
+  return normalizeText(stripTitleNoise(title) || title);
 }
 
 /**
@@ -474,28 +483,60 @@ export function isValidFineGrainedPayload(
 }
 
 /**
- * Generates clean API search query variants to handle semicolon/multi-artist tags and feat titles
+ * Generates clean, case-insensitively deduplicated API search query variants
+ * to handle semicolon/multi-artist tags, feat/remaster noise, and title/artist ordering.
  */
 export function buildApiSearchQueries(title: string, artist: string): string[] {
   const queries: string[] = [];
+  const seenLower = new Set<string>();
 
-  // 1. Sanitized query with semicolons replaced by spaces and feat tags removed from title
-  const artistNoSemi = artist.replace(/;/g, ' ').replace(/\s+/g, ' ').trim();
-  const titleClean = title.replace(/\s*[\(\[](?:feat\.?|ft\.?|featuring|with)[\s\S]*?[\)\]]/gi, '').trim();
-  const q1 = `${artistNoSemi} ${titleClean}`.trim();
-  if (q1) queries.push(q1);
+  const addQuery = (q: string) => {
+    const normalized = q.replace(/\s+/g, ' ').trim();
+    if (!normalized) return;
+    const lower = normalized.toLowerCase();
+    if (!seenLower.has(lower)) {
+      seenLower.add(lower);
+      queries.push(normalized);
+    }
+  };
+
+  const artistNoSemi = artist.replace(/[;、/]/g, ' ').replace(/\s+/g, ' ').trim();
+  const primaryArtist = artist
+    .replace(/\s*(?:feat\.?|ft\.?|featuring|with|vs\.?)\s+.*$/gi, '')
+    .replace(/[,;&/\\+、].*$/, '')
+    .replace(/\s+/g, ' ')
+    .trim() || artistNoSemi;
+  const titleStripped = stripTitleNoise(title);
+
+  // 1. Sanitized multi-artist + clean title (preserving original case/Unicode)
+  if (artistNoSemi || titleStripped) {
+    addQuery(`${artistNoSemi} ${titleStripped}`);
+  }
 
   // 2. Primary artist + clean title
+  if (primaryArtist && titleStripped) {
+    addQuery(`${primaryArtist} ${titleStripped}`);
+  }
+
+  // 3. Title + primary artist (helps providers sensitive to term order)
+  if (titleStripped && primaryArtist) {
+    addQuery(`${titleStripped} ${primaryArtist}`);
+  }
+
+  // 4. ASCII/diacritic-normalized artist + title (only added if distinct from above)
   const cArtist = cleanArtist(artist);
   const cTitle = cleanTitle(title);
   if (cArtist && cTitle) {
-    const q2 = `${cArtist} ${cTitle}`.trim();
-    if (!queries.includes(q2)) queries.push(q2);
+    addQuery(`${cArtist} ${cTitle}`);
   }
 
-  // 3. Raw input fallback
-  const rawQ = `${artist} ${title}`.trim();
-  if (!queries.includes(rawQ)) queries.push(rawQ);
+  // 5. Raw input fallback (in case original subtitle/tag matches provider catalog)
+  addQuery(`${artist} ${title}`);
+
+  // 6. Title-only last-resort fallback (safe because calculateMatchScore still gates artist & duration)
+  if (titleStripped.length >= 4 && primaryArtist) {
+    addQuery(titleStripped);
+  }
 
   return queries;
 }

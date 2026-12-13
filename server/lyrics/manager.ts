@@ -322,6 +322,11 @@ export async function fetchUnifiedElrc(
   const errors: string[] = [];
 
   for (const provider of providers) {
+    if (provider === 'lrclib') {
+      log(`[LyricEngine] Skipping lrclib for word-synced eLRC search (LRCLIB provides standard LRC only).`);
+      continue;
+    }
+
     log(`[LyricEngine] Trying provider: ${PROVIDER_DISPLAY_NAMES[provider] || provider}...`);
 
     try {
@@ -341,11 +346,9 @@ export async function fetchUnifiedElrc(
         result = await fetchKugouLyrics(title, artist, fetchOpts);
       } else if (provider === 'musixmatch') {
         result = await fetchMusixmatchLyrics(title, artist, fetchOpts);
-      } else if (provider === 'lrclib') {
-        result = await fetchLrclibLyrics(title, artist, fetchOpts);
       }
 
-      if (result && result.success && (result.elrc || (provider === 'lrclib' && result.lrc))) {
+      if (result && result.success && result.elrc) {
         log(`[LyricEngine] SUCCESS! Satisfied by ${PROVIDER_DISPLAY_NAMES[provider]} (${result.format}).`);
         return result;
       } else {

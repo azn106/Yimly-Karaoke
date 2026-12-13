@@ -1,8 +1,9 @@
-import { fetchLyrics, SongLyricsQuery } from '../lib/lyrics.js';
+import { fetchLrclibDetailed, SongLyricsQuery } from '../lib/lyrics.js';
 import { RawLyricResult, FetchLyricOptions, parseLrc, RawLyricLine } from './types.js';
 
 /**
  * Adapter that connects LRCLIB to the unified RawLyricResult interface.
+ * LRCLIB provides standard line-synced LRC only (never word-synced eLRC).
  */
 export async function fetchLrclibLyrics(
   title: string,
@@ -10,7 +11,7 @@ export async function fetchLrclibLyrics(
   options?: FetchLyricOptions
 ): Promise<RawLyricResult> {
   const log = options?.onLog || (() => {});
-  log(`[LRCLIB] Querying synced & plain lyrics for "${title}" by "${artist}"...`);
+  log(`[LRCLIB] Querying line-synced LRC lyrics for "${title}" by "${artist}"...`);
 
   try {
     const query: SongLyricsQuery = {
@@ -20,11 +21,13 @@ export async function fetchLrclibLyrics(
       duration: options?.duration,
     };
 
-    const res = await fetchLyrics(query, ['lrclib']);
-    if (res && (res.synced || res.plain)) {
-      log(`[LRCLIB] Lyrics found successfully.`);
-      const lrcContent = res.synced || res.plain || '';
-      const parsed = parseLrc(lrcContent);
+    const res = await fetchLrclibDetailed(query, {
+      requireSynced: true,
+      onLog: log,
+    });
+
+    if (res.synced) {
+      const parsed = parseLrc(res.synced);
       const lines: RawLyricLine[] = parsed.lines.map(l => ({
         startMs: l.timestampMs,
         durationMs: 0,
@@ -32,23 +35,29 @@ export async function fetchLrclibLyrics(
         text: l.text,
       }));
 
-      return {
-        success: true,
-        source: 'lrclib',
-        format: 'LRC',
-        trackTitle: title,
-        trackArtist: artist,
-        lrc: res.synced || undefined,
-        elrc: undefined,
-        lines: lines.length > 0 ? lines : undefined,
-      };
+      if (lines.length > 0) {
+        log(
+          `[LRCLIB] Synced LRC found via ${res.matchedBy || 'lrclib'} ("${res.trackName || title}" by "${res.artistName || artist}", ${lines.length} lines).`
+        );
+        return {
+          success: true,
+          source: 'lrclib',
+          format: 'LRC',
+          trackTitle: res.trackName || title,
+          trackArtist: res.artistName || artist,
+          trackId: res.id,
+          lrc: res.synced,
+          elrc: undefined,
+          lines,
+        };
+      }
     }
 
     return {
       success: false,
       source: 'lrclib',
       format: 'LRC',
-      error: 'No matching lyrics found on LRCLIB',
+      error: res.error || 'No matching synced LRC lyrics found on LRCLIB',
     };
   } catch (err: any) {
     log(`[LRCLIB] Error: ${err.message}`);

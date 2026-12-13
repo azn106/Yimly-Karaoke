@@ -10,6 +10,8 @@ import {
   FetchLyricOptions,
   MIN_MATCH_SCORE,
   isValidFineGrainedPayload,
+  buildApiSearchQueries,
+  stripTitleNoise,
 } from './types.js';
 
 // Kugou XOR key from LDDC
@@ -118,138 +120,191 @@ export async function fetchKugouLyrics(
   options?: FetchLyricOptions
 ): Promise<RawLyricResult> {
   const log = options?.onLog || (() => {});
-  // Sanitize query by removing semicolons and title feat noise
-  const sanitizedArtist = artist.replace(/;/g, ' ').replace(/\s+/g, ' ').trim();
-  const sanitizedTitle = title.replace(/\s*[\(\[](?:feat\.?|ft\.?|featuring|with)[\s\S]*?[\)\]]/gi, '').trim();
-  const query = `${sanitizedArtist} - ${sanitizedTitle}`.trim() || `${artist} - ${title}`.trim();
-  log(`[Kugou] Searching for "${query}"...`);
 
-  try {
-    let songList: any[] = [];
+  const sanitizedArtist = artist.replace(/[;、/]/g, ' ').replace(/\s+/g, ' ').trim();
+  const sanitizedTitle = stripTitleNoise(title);
+  const hyphenQuery = sanitizedArtist && sanitizedTitle
+    ? `${sanitizedArtist} - ${sanitizedTitle}`.trim()
+    : '';
 
-  // Try mobilecdn search API (standard mobile endpoint, no signature required)
-  try {
-    const mobileUrl = `https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=${encodeURIComponent(query)}&page=1&pagesize=15`;
-    const searchRes = await fetch(mobileUrl, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-      },
-      signal: AbortSignal.timeout(8000),
-    });
-
-    if (searchRes.ok) {
-      const searchData: any = await searchRes.json();
-      songList = searchData?.data?.info || [];
+  const queries: string[] = [];
+  const seenQueries = new Set<string>();
+  for (const rawQ of [hyphenQuery, ...buildApiSearchQueries(title, artist)]) {
+    const q = rawQ.replace(/\s+/g, ' ').trim();
+    if (!q) continue;
+    const lower = q.toLowerCase();
+    if (!seenQueries.has(lower)) {
+      seenQueries.add(lower);
+      queries.push(q);
     }
-  } catch (err: any) {
-    log(`[Kugou] Mobile search attempt 1 failed: ${err.message}`);
   }
+  const titleOnlyLower = sanitizedTitle.toLowerCase();
 
-  // Fallback to complexsearch if mobilecdn returned nothing
-  if (songList.length === 0) {
-    const nowSec = Math.floor(Date.now() / 1000);
-    const mid = crypto.createHash('md5').update(String(Date.now())).digest('hex');
+  try {
+    interface Candidate {
+      fileHash: string;
+      songName: string;
+      singerName: string;
+      durationSec: number;
+      score: number;
+      reason: string;
+    }
 
-    const searchParams: Record<string, any> = {
-      appid: 1005,
-      bitrate: 0,
-      callback: '',
-      clienttime: nowSec,
-      clientver: 1000,
-      filter: 10,
-      inputtype: 0,
-      iscorrection: 1,
-      isfp: 0,
-      keyword: query,
-      mid,
-      page: 1,
-      pagesize: 10,
-      platform: 'pc',
-      privilege_filter: 0,
-      srcappid: 2919,
-      tag: 'em',
-      userid: 0,
-      uuid: mid,
-    };
+    const candidateMap = new Map<string, Candidate>();
+    let totalRawResults = 0;
+    let lastQueryError: string | null = null;
 
-    searchParams['signature'] = generateKugouSignature(searchParams);
+    const scoreAndCollect = (list: any[]): number => {
+      let validInBatch = 0;
+      for (const song of list) {
+        const hash = song.hash || song.sqhash || song['320hash'] || song.FileHash || song.HQFileHash || song.SQFileHash;
+        if (!hash) continue;
 
-    try {
-      const queryStr = Object.keys(searchParams)
-        .map(k => `${encodeURIComponent(k)}=${encodeURIComponent(searchParams[k])}`)
-        .join('&');
+        const rawSongName = (song.songname || song.SongName || '').replace(/<\/?em>/g, '');
+        const rawSingerName = (song.singername || song.SingerName || '').replace(/<\/?em>/g, '');
+        const durationSec = song.duration || song.Duration || 0;
 
-      const searchRes = await fetch(`https://complexsearch.kugou.com/v2/search/song?${queryStr}`, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        },
-        signal: AbortSignal.timeout(8000),
-      });
+        const match = calculateMatchScore(
+          title,
+          artist,
+          rawSongName,
+          rawSingerName,
+          options?.duration,
+          durationSec
+        );
 
-      if (searchRes.ok) {
-        const searchData: any = await searchRes.json();
-        songList = searchData?.data?.lists || [];
+        if (match.durationPassed && match.isValid && match.score >= MIN_MATCH_SCORE) {
+          validInBatch++;
+          const existing = candidateMap.get(hash);
+          if (!existing || match.score > existing.score) {
+            candidateMap.set(hash, {
+              fileHash: hash,
+              songName: rawSongName,
+              singerName: rawSingerName,
+              durationSec,
+              score: match.score,
+              reason: match.reason,
+            });
+          }
+        }
       }
-    } catch (err: any) {
-      log(`[Kugou] Complex search attempt failed: ${err.message}`);
-    }
-  }
-
-  if (songList.length === 0) {
-    log(`[Kugou] No songs found matching "${query}".`);
-    return {
-      success: false,
-      source: 'kugou',
-      format: 'KRC',
-      error: 'No matching tracks found on Kugou',
+      return validInBatch;
     };
-  }
 
-  // Rank candidates
-  interface Candidate {
-    fileHash: string;
-    songName: string;
-    singerName: string;
-    durationSec: number;
-    score: number;
-    reason: string;
-  }
+    for (const query of queries) {
+      const isTitleOnly = Boolean(artist.trim()) && query.toLowerCase() === titleOnlyLower;
+      if (isTitleOnly && candidateMap.size > 0) {
+        continue;
+      }
 
-  const candidates: Candidate[] = [];
+      log(`[Kugou] Searching for "${query}"...`);
+      let validFoundInQuery = 0;
 
-  for (const song of songList) {
-    const hash = song.hash || song.sqhash || song['320hash'] || song.FileHash || song.HQFileHash || song.SQFileHash;
-    if (!hash) continue;
+      // Try mobilecdn search API (standard mobile endpoint, no signature required)
+      try {
+        const mobileUrl = `https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=${encodeURIComponent(query)}&page=1&pagesize=15`;
+        const searchRes = await fetch(mobileUrl, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          },
+          signal: AbortSignal.timeout(8000),
+        });
 
-    const rawSongName = (song.songname || song.SongName || '').replace(/<\/?em>/g, '');
-    const rawSingerName = (song.singername || song.SingerName || '').replace(/<\/?em>/g, '');
-    const durationSec = song.duration || song.Duration || 0;
+        if (searchRes.ok) {
+          const searchData: any = await searchRes.json();
+          const mobileList = searchData?.data?.info || [];
+          totalRawResults += mobileList.length;
+          validFoundInQuery += scoreAndCollect(mobileList);
+        } else {
+          lastQueryError = `Kugou mobile search HTTP error: ${searchRes.status}`;
+        }
+      } catch (err: any) {
+        lastQueryError = err?.message || 'Kugou mobile search failed';
+        log(`[Kugou] Mobile search failed for "${query}": ${err.message}`);
+      }
 
-    const match = calculateMatchScore(
-      title,
-      artist,
-      rawSongName,
-      rawSingerName,
-      options?.duration,
-      durationSec
-    );
+      // Try complexsearch if mobilecdn failed or returned no valid matching candidates
+      if (validFoundInQuery === 0) {
+        const nowSec = Math.floor(Date.now() / 1000);
+        const mid = crypto.createHash('md5').update(String(Date.now())).digest('hex');
 
-    if (match.durationPassed && match.isValid && match.score >= MIN_MATCH_SCORE) {
-      candidates.push({
-        fileHash: hash,
-        songName: rawSongName,
-        singerName: rawSingerName,
-        durationSec,
-        score: match.score,
-        reason: match.reason,
-      });
+        const searchParams: Record<string, any> = {
+          appid: 1005,
+          bitrate: 0,
+          callback: '',
+          clienttime: nowSec,
+          clientver: 1000,
+          filter: 10,
+          inputtype: 0,
+          iscorrection: 1,
+          isfp: 0,
+          keyword: query,
+          mid,
+          page: 1,
+          pagesize: 10,
+          platform: 'pc',
+          privilege_filter: 0,
+          srcappid: 2919,
+          tag: 'em',
+          userid: 0,
+          uuid: mid,
+        };
+
+        searchParams['signature'] = generateKugouSignature(searchParams);
+
+        try {
+          const queryStr = Object.keys(searchParams)
+            .map(k => `${encodeURIComponent(k)}=${encodeURIComponent(searchParams[k])}`)
+            .join('&');
+
+          const searchRes = await fetch(`https://complexsearch.kugou.com/v2/search/song?${queryStr}`, {
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            },
+            signal: AbortSignal.timeout(8000),
+          });
+
+          if (searchRes.ok) {
+            const searchData: any = await searchRes.json();
+            const complexList = searchData?.data?.lists || [];
+            totalRawResults += complexList.length;
+            validFoundInQuery += scoreAndCollect(complexList);
+          } else {
+            lastQueryError = `Kugou complex search HTTP error: ${searchRes.status}`;
+          }
+        } catch (err: any) {
+          lastQueryError = err?.message || 'Kugou complex search failed';
+          log(`[Kugou] Complex search failed for "${query}": ${err.message}`);
+        }
+      }
+
+      const bestScore = Math.max(0, ...Array.from(candidateMap.values()).map(c => c.score));
+      if (bestScore >= 90) {
+        break;
+      }
     }
-  }
 
-    candidates.sort((a, b) => b.score - a.score);
+    const candidates = Array.from(candidateMap.values()).sort((a, b) => b.score - a.score);
 
     if (candidates.length === 0) {
-      log(`[Kugou] Found ${songList.length} results, but none satisfied duration/metadata thresholds.`);
+      if (totalRawResults === 0 && lastQueryError) {
+        return {
+          success: false,
+          source: 'kugou',
+          format: 'KRC',
+          error: lastQueryError,
+        };
+      }
+      if (totalRawResults === 0) {
+        log(`[Kugou] No songs found matching "${title}" by "${artist}".`);
+        return {
+          success: false,
+          source: 'kugou',
+          format: 'KRC',
+          error: 'No matching tracks found on Kugou',
+        };
+      }
+      log(`[Kugou] Found ${totalRawResults} results across queries, but none satisfied duration/metadata thresholds.`);
       return {
         success: false,
         source: 'kugou',
@@ -258,7 +313,7 @@ export async function fetchKugouLyrics(
       };
     }
 
-    // Try candidates
+    // Try top candidates
     for (let i = 0; i < Math.min(3, candidates.length); i++) {
       const cand = candidates[i];
       log(`[Kugou] Querying lyrics for candidate #${i + 1}: "${cand.songName}" by "${cand.singerName}" (Hash: ${cand.fileHash}, score: ${cand.score})...`);
@@ -284,85 +339,92 @@ export async function fetchKugouLyrics(
         .join('&');
       const lyricSearchUrl = `https://lyrics.kugou.com/v1/search?${queryStr}`;
 
-      const lyricSearchRes = await fetch(lyricSearchUrl, {
-        headers: {
-          'User-Agent': 'Android14-1070-11070-201-0-Lyric-wifi',
-          'KG-Rec': '1',
-          'KG-RC': '1',
-          'KG-CLIENTTIMEMS': String(nowMs),
-          mid,
-        },
-        signal: AbortSignal.timeout(8000),
-      });
-
-      if (!lyricSearchRes.ok) continue;
-
-      const lyricSearchData: any = await lyricSearchRes.json();
-      const candidatesList = lyricSearchData?.candidates || [];
-      if (candidatesList.length === 0) continue;
-
-      const firstCandidate = candidatesList[0];
-      const dlParams: Record<string, any> = {
-        accesskey: firstCandidate.accesskey,
-        appid: '3116',
-        charset: 'utf8',
-        client: 'mobi',
-        clientver: '11070',
-        fmt: 'krc',
-        id: firstCandidate.id,
-        ver: '1',
-      };
-      dlParams.signature = generateKugouSignature(dlParams);
-
-      const dlQuery = Object.keys(dlParams)
-        .map(k => `${k}=${encodeURIComponent(dlParams[k])}`)
-        .join('&');
-      const downloadUrl = `https://lyrics.kugou.com/download?${dlQuery}`;
-
-      const downloadRes = await fetch(downloadUrl, {
-        headers: {
-          'User-Agent': 'Android14-1070-11070-201-0-Lyric-wifi',
-          'KG-Rec': '1',
-          'KG-RC': '1',
-          'KG-CLIENTTIMEMS': String(Date.now()),
-          mid,
-        },
-        signal: AbortSignal.timeout(8000),
-      });
-
-      if (!downloadRes.ok) continue;
-
-      const downloadData: any = await downloadRes.json();
-      const b64Content = downloadData?.content;
-      if (!b64Content || typeof b64Content !== 'string') continue;
-
       try {
-        const rawBuf = Buffer.from(b64Content, 'base64');
-        const decryptedKrc = krcDecrypt(rawBuf);
+        const lyricSearchRes = await fetch(lyricSearchUrl, {
+          headers: {
+            'User-Agent': 'Android14-1070-11070-201-0-Lyric-wifi',
+            'KG-Rec': '1',
+            'KG-RC': '1',
+            'KG-CLIENTTIMEMS': String(nowMs),
+            mid,
+          },
+          signal: AbortSignal.timeout(8000),
+        });
 
-        const lines = parseKrc(decryptedKrc);
-        const payloadCheck = isValidFineGrainedPayload(lines);
-        if (payloadCheck.valid) {
-          const elrc = renderRawLinesToElrc(lines, options?.leadInMs ?? 500);
-          const lrc = renderRawLinesToLrc(lines);
+        if (!lyricSearchRes.ok) continue;
 
-          log(`[Kugou] Successfully decrypted and parsed raw KRC (${lines.length} lines, word-synced) for "${cand.songName}".`);
-          return {
-            success: true,
-            source: 'kugou',
-            format: 'KRC',
-            trackTitle: cand.songName,
-            trackArtist: cand.singerName,
-            trackId: cand.fileHash,
-            lines,
-            elrc: elrc || undefined,
-            lrc: lrc || undefined,
+        const lyricSearchData: any = await lyricSearchRes.json();
+        const candidatesList = lyricSearchData?.candidates || [];
+        if (candidatesList.length === 0) continue;
+
+        for (const lyricCand of candidatesList.slice(0, 3)) {
+          if (!lyricCand?.id || !lyricCand?.accesskey) continue;
+
+          const dlParams: Record<string, any> = {
+            accesskey: lyricCand.accesskey,
+            appid: '3116',
+            charset: 'utf8',
+            client: 'mobi',
+            clientver: '11070',
+            fmt: 'krc',
+            id: lyricCand.id,
+            ver: '1',
           };
-        } else {
-          log(`[Kugou] Candidate #${i + 1} KRC rejected: ${payloadCheck.reason}`);
+          dlParams.signature = generateKugouSignature(dlParams);
+
+          const dlQuery = Object.keys(dlParams)
+            .map(k => `${k}=${encodeURIComponent(dlParams[k])}`)
+            .join('&');
+          const downloadUrl = `https://lyrics.kugou.com/download?${dlQuery}`;
+
+          try {
+            const downloadRes = await fetch(downloadUrl, {
+              headers: {
+                'User-Agent': 'Android14-1070-11070-201-0-Lyric-wifi',
+                'KG-Rec': '1',
+                'KG-RC': '1',
+                'KG-CLIENTTIMEMS': String(Date.now()),
+                mid,
+              },
+              signal: AbortSignal.timeout(8000),
+            });
+
+            if (!downloadRes.ok) continue;
+
+            const downloadData: any = await downloadRes.json();
+            const b64Content = downloadData?.content;
+            if (!b64Content || typeof b64Content !== 'string') continue;
+
+            const rawBuf = Buffer.from(b64Content, 'base64');
+            const decryptedKrc = krcDecrypt(rawBuf);
+
+            const lines = parseKrc(decryptedKrc);
+            const payloadCheck = isValidFineGrainedPayload(lines);
+            if (payloadCheck.valid) {
+              const elrc = renderRawLinesToElrc(lines, options?.leadInMs ?? 500);
+              const lrc = renderRawLinesToLrc(lines);
+
+              log(`[Kugou] Successfully decrypted and parsed raw KRC (${lines.length} lines, word-synced) for "${cand.songName}".`);
+              return {
+                success: true,
+                source: 'kugou',
+                format: 'KRC',
+                trackTitle: cand.songName,
+                trackArtist: cand.singerName,
+                trackId: cand.fileHash,
+                lines,
+                elrc: elrc || undefined,
+                lrc: lrc || undefined,
+              };
+            } else {
+              log(`[Kugou] Candidate #${i + 1} KRC rejected: ${payloadCheck.reason}`);
+            }
+          } catch (decErr: any) {
+            log(`[Kugou] Candidate #${i + 1} KRC download/decryption failed: ${decErr.message}`);
+          }
         }
-      } catch (decErr: any) {
-        log(`[Kugou] Candidate #${i + 1} KRC decryption failed: ${decErr.message}`);
+      } catch (lyricErr: any) {
+        log(`[Kugou] Candidate #${i + 1} lyric search failed: ${lyricErr.message}`);
       }
     }
 
