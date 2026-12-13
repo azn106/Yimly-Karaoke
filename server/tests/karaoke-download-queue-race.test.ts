@@ -59,6 +59,7 @@ const createdSongIds: number[] = [];
 const createdArtistIds: number[] = [];
 const createdFiles: string[] = [];
 const createdDirs: string[] = [];
+const createdDownloadJobIds: string[] = [];
 
 async function createTestSession(nameSuffix: string) {
   const res = await fetch(`${baseUrl}/api/karaoke/sessions`, {
@@ -222,6 +223,7 @@ test('2. Fast/immediate download completion: queue_items exists before worker st
   let createdSongId: number | null = null;
 
   (downloadQueue as any).startJob = async (jobId: string) => {
+    createdDownloadJobIds.push(jobId);
     const job = await downloadQueue.getJob(jobId);
     const trackId = job?.tracks[0]?.id;
     const preRows = trackId
@@ -1377,6 +1379,9 @@ test('H. Frontend host (RoomSession) and guest (GuestRoom) queue helpers reflect
 });
 
 test('Teardown karaoke Download & Queue race test harness', async () => {
+  for (const jobId of createdDownloadJobIds) {
+    await downloadQueue.discardUnstartedJob(jobId).catch(() => {});
+  }
   for (const sId of createdSessionIds) {
     await db.delete(queueItems).where(eq(queueItems.sessionId, sId));
     await db.delete(controllers).where(eq(controllers.sessionId, sId));
