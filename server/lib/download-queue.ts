@@ -1577,7 +1577,7 @@ export class DownloadQueueManager {
       }).where(eq(downloadTrackJobs.id, track.id));
 
       if (track.status === 'completed' && track.outputPath) {
-        // Trigger standalone song processing pipeline (Demucs GPU + FFmpeg instrumental + Cloud lyrics + Library indexing)
+        // Trigger standalone song processing pipeline (Demucs GPU + FFmpeg instrumental + Library indexing)
         try {
           const jobRec = await db.select().from(downloadJobs).where(eq(downloadJobs.id, track.jobId)).limit(1);
           if (jobRec.length > 0 && jobRec[0].libraryId) {
