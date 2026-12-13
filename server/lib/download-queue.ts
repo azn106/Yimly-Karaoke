@@ -7,7 +7,7 @@ import { db } from '../db/index.js';
 import { downloadJobs, downloadTrackJobs, libraries, queueItems, playlists, playlistSongs, songs, songVerifiedSources, artists } from '../db/schema.js';
 import { eq, and, asc, inArray, sql, ne } from 'drizzle-orm';
 import { scanLibrary } from './scanner.js';
-import { stripLrcTimestamps } from './lyrics.js';
+import { stripLrcTimestamps, isLrcContentValid } from './lyrics.js';
 import { fetchSongDualLyrics } from '../lyrics/manager.js';
 import { getElrcLineLeadInMsFromDb } from '../karaoke-sync-config.js';
 import { matchSpotifyTrackToYouTube } from './youtube-matcher.js';
@@ -1514,12 +1514,21 @@ export class DownloadQueueManager {
           return;
         }
 
-        // Save each representation independently; never overwrite existing good lyrics.
-        if (lyricsResult?.lrcResult?.lrc && !fs.existsSync(finalDestLrc)) {
+        // Preserve valid existing sidecars, but replace stale/invalid files with
+        // a newly validated provider result. LRC and eLRC are handled separately.
+        const needsLyricsSidecar = async (filePath: string): Promise<boolean> => {
+          if (!fs.existsSync(filePath)) return true;
+          try {
+            return !isLrcContentValid(await fs.promises.readFile(filePath, 'utf-8'));
+          } catch {
+            return true;
+          }
+        };
+        if (lyricsResult?.lrcResult?.lrc && await needsLyricsSidecar(finalDestLrc)) {
           await fs.promises.writeFile(finalDestLrc, lyricsResult.lrcResult.lrc, 'utf-8');
           console.log(`[Downloader] Saved LRC from ${lyricsResult.lrcResult.source}`);
         }
-        if (lyricsResult?.elrcResult?.elrc && !fs.existsSync(finalDestElrc)) {
+        if (lyricsResult?.elrcResult?.elrc && await needsLyricsSidecar(finalDestElrc)) {
           await fs.promises.writeFile(finalDestElrc, lyricsResult.elrcResult.elrc, 'utf-8');
           console.log(`[Downloader] Saved eLRC from ${lyricsResult.elrcResult.source}`);
         }
