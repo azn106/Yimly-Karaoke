@@ -514,10 +514,12 @@ test('RoomSession Host Add Songs supports TV auto-detection, mode override persi
 
     // Space + Backspace + Search submit
     await act(async () => {
+      searchInput.setSelectionRange(4, 4);
       container.querySelector<HTMLButtonElement>('[data-tv-id="kb-key-space"]')!.click();
       await new Promise(r => setTimeout(r, 5));
     });
     await act(async () => {
+      searchInput.setSelectionRange(5, 5);
       container.querySelector<HTMLButtonElement>('[data-tv-id="kb-key-1"]')!.click();
       await new Promise(r => setTimeout(r, 5));
     });
@@ -628,11 +630,11 @@ test('RoomSession Host Add Songs supports TV auto-detection, mode override persi
     noPointer: true,
     localStorageSeed: { [LIBRARY_KEYBOARD_MODE_STORAGE_KEY]: 'system' },
   });
-  const container = envReload.dom.window.document.getElementById('root')!;
-  const root = createRoot(container);
+  const reloadContainer = envReload.dom.window.document.getElementById('root')!;
+  const reloadRoot = createRoot(reloadContainer);
   try {
     await act(async () => {
-      root.render(
+      reloadRoot.render(
         React.createElement(
           MemoryRouter,
           { initialEntries: ['/rooms/session-1?role=host'] },
@@ -649,20 +651,20 @@ test('RoomSession Host Add Songs supports TV auto-detection, mode override persi
     });
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>('[data-tv-id="header-add-song-button"]')!.click();
+      reloadContainer.querySelector<HTMLButtonElement>('[data-tv-id="header-add-song-button"]')!.click();
     });
     await act(async () => {
       await new Promise(r => setTimeout(r, 70));
     });
 
-    const modeSelect = container.querySelector<HTMLSelectElement>('[data-tv-id="library-keyboard-mode"]')!;
-    const searchInput = container.querySelector<HTMLInputElement>('[data-tv-id="library-search"]')!;
+    const modeSelect = reloadContainer.querySelector<HTMLSelectElement>('[data-tv-id="library-keyboard-mode"]')!;
+    const searchInput = reloadContainer.querySelector<HTMLInputElement>('[data-tv-id="library-search"]')!;
     assert.strictEqual(modeSelect.value, 'system', 'Persisted system preference restored on reload');
     assert.strictEqual(searchInput.getAttribute('inputmode'), 'search');
-    assert.strictEqual(container.querySelector('[data-tv-keyboard="add-songs"]'), null);
+    assert.strictEqual(reloadContainer.querySelector('[data-tv-keyboard="add-songs"]'), null);
   } finally {
     await act(async () => {
-      root.unmount();
+      reloadRoot.unmount();
     });
     envReload.restore();
   }
@@ -692,7 +694,8 @@ test('GuestRoom Add Song defaults to System keyboard on Android phone and On-scr
       );
     });
 
-    const addBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('ADD SONG'))!;
+    const buttons = Array.from(container.querySelectorAll('button')) as HTMLButtonElement[];
+    const addBtn = buttons.find(b => b.textContent?.includes('ADD SONG'))!;
     await act(async () => {
       addBtn.click();
     });
@@ -745,7 +748,8 @@ test('GuestRoom Add Song defaults to System keyboard on Android phone and On-scr
         );
       });
 
-      const addBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('ADD SONG'))!;
+      const buttons = Array.from(container.querySelectorAll('button')) as HTMLButtonElement[];
+      const addBtn = buttons.find(b => b.textContent?.includes('ADD SONG'))!;
       await act(async () => {
         addBtn.click();
       });
