@@ -7,7 +7,7 @@ import { replaceSongRecordingSource, replaceSongInstrumental, getReplacementJob,
 import { formatArtistDisplay, cleanupOrphanedRecords } from '../lib/artist-utils.js';
 import { broadcastSongOffsetToRooms, getRoomState } from '../ws/index.js';
 import { isLrcContentValid } from '../lib/lyrics.js';
-import { fetchSongDualLyrics, runLrcPipeline, runElrcPipeline } from '../lyrics/manager.js';
+import { fetchSongDualLyrics, runLrcPipeline, runElrcPipeline, isValidStandardLrcResult, isValidWordSyncedElrcResult } from '../lyrics/manager.js';
 import { getElrcLineLeadInMsFromDb } from '../karaoke-sync-config.js';
 import { resolveDataDir } from '../lib/paths.js';
 import fs from 'fs';
@@ -689,11 +689,11 @@ router.get('/:id/lyrics', async (req, res) => {
         if (fs.existsSync(filePath)) {
           try {
             const content = await fs.promises.readFile(filePath, 'utf-8');
-            if (isLrcContentValid(content)) {
+            if (isValidWordSyncedElrcResult(content)) {
               await persistMatchedPath(filePath, true);
               return res.type('text/plain').send(content);
             } else {
-              console.warn(`[Lyrics] .elrc.lrc at ${filePath} is invalid/unparseable; falling back to .lrc`);
+              console.warn(`[Lyrics] .elrc.lrc at ${filePath} is not genuine word-synced eLRC; falling back`);
             }
           } catch (e) {
             console.warn(`[Lyrics] Could not read .elrc.lrc at ${filePath}:`, e);
@@ -709,11 +709,11 @@ router.get('/:id/lyrics', async (req, res) => {
       if (fs.existsSync(filePath)) {
         try {
           const content = await fs.promises.readFile(filePath, 'utf-8');
-          if (isLrcContentValid(content)) {
+          if (isValidStandardLrcResult(content)) {
             await persistMatchedPath(filePath, false);
             return res.type('text/plain').send(content);
           } else {
-            console.warn(`[Lyrics] .lrc at ${filePath} is invalid/unparseable; checking other fallbacks`);
+            console.warn(`[Lyrics] .lrc at ${filePath} is not valid standard LRC; checking other fallbacks`);
           }
         } catch (e) {
           console.warn(`[Lyrics] Could not read .lrc at ${filePath}:`, e);
@@ -741,6 +741,47 @@ router.get('/:id/lyrics', async (req, res) => {
     res.status(500).json({ error: 'Failed to fetch lyrics' });
   }
 });
+
+// Helper for atomic upsert of single format lyrics path without overwriting other format or creating duplicate rows
+async function upsertSongLyricsPath(songId: number, format: 'lrc' | 'elrc', filePath: string | null) {
+  const rows = await db.select().from(lyrics).where(eq(lyrics.songId, songId));
+  if (rows.length === 0) {
+    if (filePath) {
+      try {
+        const values: any = { songId };
+        if (format === 'lrc') values.lrcPath = filePath;
+        else values.elrcPath = filePath;
+        await db.insert(lyrics).values(values);
+      } catch (err) {
+        const retryRows = await db.select().from(lyrics).where(eq(lyrics.songId, songId));
+        if (retryRows.length > 0) {
+          const updates: any = {};
+          if (format === 'lrc') updates.lrcPath = filePath;
+          else updates.elrcPath = filePath;
+          await db.update(lyrics).set(updates).where(eq(lyrics.id, retryRows[0].id));
+        } else {
+          throw err;
+        }
+      }
+    }
+  } else {
+    const primary = rows[0];
+    const updates: any = {};
+    if (format === 'lrc') {
+      if (primary.lrcPath !== filePath) updates.lrcPath = filePath;
+    } else {
+      if (primary.elrcPath !== filePath) updates.elrcPath = filePath;
+    }
+    if (Object.keys(updates).length > 0) {
+      await db.update(lyrics).set(updates).where(eq(lyrics.id, primary.id));
+    }
+    if (rows.length > 1) {
+      for (let i = 1; i < rows.length; i++) {
+        await db.delete(lyrics).where(eq(lyrics.id, rows[i].id));
+      }
+    }
+  }
+}
 
 // Manual lyrics refetch is deliberately user-triggered; there is no automatic retry loop.
 const activeLyricsRefetches = new Set<string>();
@@ -792,25 +833,28 @@ router.post('/:id/lyrics/refetch', async (req: AuthenticatedRequest, res: any) =
     const existingRows = await db.select().from(lyrics).where(eq(lyrics.songId, id)).limit(1);
     const existingLyrics = existingRows[0];
 
-    const isValidFile = async (filePath?: string | null) => {
+    const isValidFile = async (filePath?: string | null, isElrcFormat = false) => {
       if (!filePath || !fs.existsSync(filePath)) return false;
       try {
-        return isLrcContentValid(await fs.promises.readFile(filePath, 'utf-8'));
+        const text = await fs.promises.readFile(filePath, 'utf-8');
+        return isElrcFormat ? isValidWordSyncedElrcResult(text) : isValidStandardLrcResult(text);
       } catch {
         return false;
       }
     };
 
-    // Check both DB-referenced files and canonical sidecars. A valid file may
-    // already exist on disk even when the lyrics table has not indexed it yet.
-    const findValidFile = async (candidates: Array<string | null | undefined>) => {
-      for (const candidate of candidates) {
-        if (await isValidFile(candidate)) return candidate!;
-      }
+    const existingLrcPath = await (async () => {
+      if (existingLyrics?.lrcPath && await isValidFile(existingLyrics.lrcPath, false)) return existingLyrics.lrcPath;
+      if (await isValidFile(lrcPath, false)) return lrcPath;
       return null;
-    };
-    const existingLrcPath = await findValidFile([existingLyrics?.lrcPath, lrcPath]);
-    const existingElrcPath = await findValidFile([existingLyrics?.elrcPath, elrcPath]);
+    })();
+
+    const existingElrcPath = await (async () => {
+      if (existingLyrics?.elrcPath && await isValidFile(existingLyrics.elrcPath, true)) return existingLyrics.elrcPath;
+      if (await isValidFile(elrcPath, true)) return elrcPath;
+      return null;
+    })();
+
     const existingLrcValid = !!existingLrcPath;
     const existingElrcValid = !!existingElrcPath;
     const targetLrcPath = existingLrcPath || lrcPath;
@@ -819,17 +863,6 @@ router.post('/:id/lyrics/refetch', async (req: AuthenticatedRequest, res: any) =
     const leadInMs = await getElrcLineLeadInMsFromDb();
 
     if (format === 'lrc') {
-      if (existingLrcValid) {
-        return res.json({
-          success: true,
-          found: true,
-          hasLrc: true,
-          hasElrc: existingElrcValid,
-          savedLrc: false,
-          savedElrc: false,
-          providersSearched: [],
-        });
-      }
       const lrcRes = await runLrcPipeline(song.title, song.artist || '', {
         album: song.album || undefined,
         duration: song.duration || undefined,
@@ -838,19 +871,16 @@ router.post('/:id/lyrics/refetch', async (req: AuthenticatedRequest, res: any) =
       });
 
       let savedLrc = false;
+      let finalLrcPath = existingLrcPath;
       if (lrcRes.result?.lrc) {
         await fs.promises.writeFile(targetLrcPath, lrcRes.result.lrc, 'utf-8');
         savedLrc = true;
+        finalLrcPath = targetLrcPath;
       }
 
-      const lrcExists = existingLrcValid || savedLrc;
+      const lrcExists = !!finalLrcPath && fs.existsSync(finalLrcPath) && isValidStandardLrcResult(await fs.promises.readFile(finalLrcPath, 'utf-8'));
       if (lrcExists) {
-        const values: any = { lrcPath: targetLrcPath };
-        if (existingLyrics) {
-          await db.update(lyrics).set(values).where(eq(lyrics.id, existingLyrics.id));
-        } else {
-          await db.insert(lyrics).values({ songId: id, ...values });
-        }
+        await upsertSongLyricsPath(id, 'lrc', finalLrcPath);
       }
 
       return res.json({
@@ -865,17 +895,6 @@ router.post('/:id/lyrics/refetch', async (req: AuthenticatedRequest, res: any) =
     }
 
     if (format === 'elrc') {
-      if (existingElrcValid) {
-        return res.json({
-          success: true,
-          found: true,
-          hasLrc: existingLrcValid,
-          hasElrc: true,
-          savedLrc: false,
-          savedElrc: false,
-          providersSearched: [],
-        });
-      }
       const elrcRes = await runElrcPipeline(song.title, song.artist || '', {
         album: song.album || undefined,
         duration: song.duration || undefined,
@@ -884,19 +903,16 @@ router.post('/:id/lyrics/refetch', async (req: AuthenticatedRequest, res: any) =
       });
 
       let savedElrc = false;
+      let finalElrcPath = existingElrcPath;
       if (elrcRes.result?.elrc) {
         await fs.promises.writeFile(targetElrcPath, elrcRes.result.elrc, 'utf-8');
         savedElrc = true;
+        finalElrcPath = targetElrcPath;
       }
 
-      const elrcExists = existingElrcValid || savedElrc;
+      const elrcExists = !!finalElrcPath && fs.existsSync(finalElrcPath) && isValidWordSyncedElrcResult(await fs.promises.readFile(finalElrcPath, 'utf-8'));
       if (elrcExists) {
-        const values: any = { elrcPath: targetElrcPath };
-        if (existingLyrics) {
-          await db.update(lyrics).set(values).where(eq(lyrics.id, existingLyrics.id));
-        } else {
-          await db.insert(lyrics).values({ songId: id, ...values });
-        }
+        await upsertSongLyricsPath(id, 'elrc', finalElrcPath);
       }
 
       return res.json({

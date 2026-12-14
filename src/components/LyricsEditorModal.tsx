@@ -15,6 +15,7 @@ export default function LyricsEditorModal({ isOpen, songId, songTitle, format, o
   const [content, setContent] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  const [initialContent, setInitialContent] = useState('');
   const [isFetching, setIsFetching] = useState(false);
   const [isNew, setIsNew] = useState(false);
   const [error, setError] = useState('');
@@ -26,6 +27,7 @@ export default function LyricsEditorModal({ isOpen, songId, songTitle, format, o
       setError('');
       setSuccessMessage('');
       setContent('');
+      setInitialContent('');
       setIsNew(false);
       fetch(`/api/songs/${songId}/lyrics?format=${format}`)
         .then(res => {
@@ -41,6 +43,7 @@ export default function LyricsEditorModal({ isOpen, songId, songTitle, format, o
         })
         .then(text => {
           setContent(text);
+          setInitialContent(text);
           setIsLoading(false);
         })
         .catch(err => {
@@ -52,6 +55,11 @@ export default function LyricsEditorModal({ isOpen, songId, songTitle, format, o
 
   const handleFetch = async () => {
     if (!songId || isFetching) return;
+    if (content !== initialContent) {
+      if (!window.confirm('You have unsaved changes. Fetching new lyrics will overwrite your manual edits. Proceed?')) {
+        return;
+      }
+    }
     setIsFetching(true);
     setError('');
     setSuccessMessage('');
@@ -69,6 +77,7 @@ export default function LyricsEditorModal({ isOpen, songId, songTitle, format, o
       }
       const text = await res.text();
       setContent(text);
+      setInitialContent(text);
       setIsNew(false);
       onSave(songId, format, true);
       setSuccessMessage(`Successfully fetched ${format.toUpperCase()} lyrics from providers!`);
