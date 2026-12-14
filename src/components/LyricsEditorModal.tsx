@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { X, Save, Music } from 'lucide-react';
+import { X, Save, Music, Sparkles } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 
 interface LyricsEditorModalProps {
@@ -15,13 +15,16 @@ export default function LyricsEditorModal({ isOpen, songId, songTitle, format, o
   const [content, setContent] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  const [isFetching, setIsFetching] = useState(false);
   const [isNew, setIsNew] = useState(false);
   const [error, setError] = useState('');
+  const [successMessage, setSuccessMessage] = useState('');
 
   useEffect(() => {
     if (isOpen && songId) {
       setIsLoading(true);
       setError('');
+      setSuccessMessage('');
       setContent('');
       setIsNew(false);
       fetch(`/api/songs/${songId}/lyrics?format=${format}`)
@@ -47,10 +50,41 @@ export default function LyricsEditorModal({ isOpen, songId, songTitle, format, o
     }
   }, [isOpen, songId, format]);
 
+  const handleFetch = async () => {
+    if (!songId || isFetching) return;
+    setIsFetching(true);
+    setError('');
+    setSuccessMessage('');
+    try {
+      const refetchRes = await fetch(`/api/songs/${songId}/lyrics/refetch?format=${format}`, {
+        method: 'POST',
+      });
+      const refetchData = await refetchRes.json().catch(() => ({}));
+      if (!refetchRes.ok || !refetchData.success) {
+        throw new Error(refetchData.error || `Failed to fetch ${format.toUpperCase()} lyrics from providers`);
+      }
+      const res = await fetch(`/api/songs/${songId}/lyrics?format=${format}`);
+      if (!res.ok) {
+        throw new Error('Failed to load fetched lyrics content');
+      }
+      const text = await res.text();
+      setContent(text);
+      setIsNew(false);
+      onSave(songId, format, true);
+      setSuccessMessage(`Successfully fetched ${format.toUpperCase()} lyrics from providers!`);
+      setTimeout(() => setSuccessMessage(''), 4000);
+    } catch (err: any) {
+      setError(err?.message || 'Error fetching lyrics.');
+    } finally {
+      setIsFetching(false);
+    }
+  };
+
   const handleSave = async () => {
     if (!songId) return;
     setIsSaving(true);
     setError('');
+    setSuccessMessage('');
     try {
       const res = await fetch(`/api/songs/${songId}/lrc?format=${format}`, {
         method: 'POST',
@@ -71,7 +105,7 @@ export default function LyricsEditorModal({ isOpen, songId, songTitle, format, o
   };
 
   const handleDelete = async () => {
-    if (!songId || !window.confirm('Are you sure you want to delete these lyrics?')) return;
+    if (!songId || !window.confirm(`Are you sure you want to delete these ${format.toUpperCase()} lyrics?`)) return;
     setIsSaving(true);
     try {
       const res = await fetch(`/api/songs/${songId}/lrc?format=${format}`, { method: 'DELETE' });
@@ -137,9 +171,16 @@ export default function LyricsEditorModal({ isOpen, songId, songTitle, format, o
                 {error}
               </div>
             )}
+            {successMessage && (
+              <div className="mb-4 p-3 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 text-sm">
+                {successMessage}
+              </div>
+            )}
             
-            {isLoading ? (
-              <div className="flex-1 flex items-center justify-center text-zinc-400">Loading lyrics...</div>
+            {isLoading || isFetching ? (
+              <div className="flex-1 flex items-center justify-center text-zinc-400">
+                {isFetching ? `Fetching ${format.toUpperCase()} lyrics from providers...` : 'Loading lyrics...'}
+              </div>
             ) : (
               <textarea
                 value={content}
@@ -156,17 +197,26 @@ export default function LyricsEditorModal({ isOpen, songId, songTitle, format, o
           </div>
 
           <div className="p-6 border-t border-white/10 bg-[#12131C] flex items-center justify-between gap-3">
-            <div>
+            <div className="flex items-center gap-2">
               {!isNew && (
                 <button
                   type="button"
                   onClick={handleDelete}
-                  disabled={isSaving || isLoading}
+                  disabled={isSaving || isLoading || isFetching}
                   className="px-4 py-2.5 rounded-xl text-sm font-semibold text-white bg-red-500/80 hover:bg-red-600 transition-colors flex items-center gap-2 disabled:opacity-50"
                 >
                   Delete File
                 </button>
               )}
+              <button
+                type="button"
+                onClick={handleFetch}
+                disabled={isSaving || isLoading || isFetching}
+                className="px-4 py-2.5 rounded-xl text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 transition-colors flex items-center gap-2 disabled:opacity-50"
+              >
+                <Sparkles className="w-4 h-4" />
+                {isFetching ? 'Fetching...' : `Fetch ${format.toUpperCase()}`}
+              </button>
             </div>
 
             <div className="flex items-center gap-3">
@@ -180,7 +230,7 @@ export default function LyricsEditorModal({ isOpen, songId, songTitle, format, o
               <button
                 type="button"
                 onClick={handleSave}
-                disabled={isSaving || isLoading}
+                disabled={isSaving || isLoading || isFetching}
                 className="px-5 py-2.5 rounded-xl text-sm font-semibold text-white bg-[#F472B6] hover:bg-[#F472B6]/90 transition-colors flex items-center gap-2 disabled:opacity-50 shadow-lg shadow-[#F472B6]/20"
               >
                 <Save className="w-4 h-4" />

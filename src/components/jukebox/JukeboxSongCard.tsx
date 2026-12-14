@@ -118,7 +118,7 @@ export default function JukeboxSongCard({
         <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
           <span className={`truncate text-sm font-semibold ${unavailable ? 'italic text-zinc-500' : isCurrent ? 'text-[#F472B6]' : 'text-white'}`} title={title}>{title}</span>
           {isCurrent && <EqualizerIndicator isPlaying={isPlaying} />}
-          {!unavailable && (song?.hasLrc || song?.hasElrc) && <LyricBadges hasLrc={song.hasLrc} hasElrc={song.hasElrc} onOpenLyrics={onOpenLyrics} />}
+          {!unavailable && <LyricBadges hasLrc={Boolean(song?.hasLrc)} hasElrc={Boolean(song?.hasElrc)} onOpenLyrics={onOpenLyrics} />}
           {audioJob && <ReplacementBadge job={audioJob} />}
           {instrumentalJob && <ReplacementBadge job={instrumentalJob} />}
           {unavailable && <span className="shrink-0 rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-400">Unavailable</span>}

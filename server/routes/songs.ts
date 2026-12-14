@@ -7,7 +7,7 @@ import { replaceSongRecordingSource, replaceSongInstrumental, getReplacementJob,
 import { formatArtistDisplay, cleanupOrphanedRecords } from '../lib/artist-utils.js';
 import { broadcastSongOffsetToRooms, getRoomState } from '../ws/index.js';
 import { isLrcContentValid } from '../lib/lyrics.js';
-import { fetchSongDualLyrics } from '../lyrics/manager.js';
+import { fetchSongDualLyrics, runLrcPipeline, runElrcPipeline } from '../lyrics/manager.js';
 import { getElrcLineLeadInMsFromDb } from '../karaoke-sync-config.js';
 import { resolveDataDir } from '../lib/paths.js';
 import fs from 'fs';
@@ -743,16 +743,24 @@ router.get('/:id/lyrics', async (req, res) => {
 });
 
 // Manual lyrics refetch is deliberately user-triggered; there is no automatic retry loop.
-const activeLyricsRefetches = new Set<number>();
+const activeLyricsRefetches = new Set<string>();
 
 router.post('/:id/lyrics/refetch', async (req: AuthenticatedRequest, res: any) => {
   const id = Number.parseInt(req.params.id, 10);
   if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid song ID' });
-  if (activeLyricsRefetches.has(id)) {
-    return res.status(409).json({ error: 'A lyrics refetch is already running for this song' });
+
+  const formatParam = req.query.format;
+  if (formatParam !== undefined && formatParam !== 'lrc' && formatParam !== 'elrc') {
+    return res.status(400).json({ error: 'Invalid format parameter. Must be lrc or elrc' });
+  }
+  const format = formatParam as 'lrc' | 'elrc' | undefined;
+  const lockKey = `${id}:${format || 'both'}`;
+
+  if (activeLyricsRefetches.has(lockKey)) {
+    return res.status(409).json({ error: 'A lyrics fetch is already running for this song and format' });
   }
 
-  activeLyricsRefetches.add(id);
+  activeLyricsRefetches.add(lockKey);
   try {
     const songRows = await db.select({
       title: songs.title,
@@ -808,6 +816,100 @@ router.post('/:id/lyrics/refetch', async (req: AuthenticatedRequest, res: any) =
     const targetLrcPath = existingLrcPath || lrcPath;
     const targetElrcPath = existingElrcPath || elrcPath;
 
+    const leadInMs = await getElrcLineLeadInMsFromDb();
+
+    if (format === 'lrc') {
+      if (existingLrcValid) {
+        return res.json({
+          success: true,
+          found: true,
+          hasLrc: true,
+          hasElrc: existingElrcValid,
+          savedLrc: false,
+          savedElrc: false,
+          providersSearched: [],
+        });
+      }
+      const lrcRes = await runLrcPipeline(song.title, song.artist || '', {
+        album: song.album || undefined,
+        duration: song.duration || undefined,
+        leadInMs,
+        onLog: (message) => console.log(`[Manual LRC Refetch] ${message}`),
+      });
+
+      let savedLrc = false;
+      if (lrcRes.result?.lrc) {
+        await fs.promises.writeFile(targetLrcPath, lrcRes.result.lrc, 'utf-8');
+        savedLrc = true;
+      }
+
+      const lrcExists = existingLrcValid || savedLrc;
+      if (lrcExists) {
+        const values: any = { lrcPath: targetLrcPath };
+        if (existingLyrics) {
+          await db.update(lyrics).set(values).where(eq(lyrics.id, existingLyrics.id));
+        } else {
+          await db.insert(lyrics).values({ songId: id, ...values });
+        }
+      }
+
+      return res.json({
+        success: lrcExists,
+        found: lrcExists,
+        hasLrc: lrcExists,
+        hasElrc: existingElrcValid,
+        savedLrc,
+        savedElrc: false,
+        providersSearched: lrcRes.steps.map((step) => step.provider),
+      });
+    }
+
+    if (format === 'elrc') {
+      if (existingElrcValid) {
+        return res.json({
+          success: true,
+          found: true,
+          hasLrc: existingLrcValid,
+          hasElrc: true,
+          savedLrc: false,
+          savedElrc: false,
+          providersSearched: [],
+        });
+      }
+      const elrcRes = await runElrcPipeline(song.title, song.artist || '', {
+        album: song.album || undefined,
+        duration: song.duration || undefined,
+        leadInMs,
+        onLog: (message) => console.log(`[Manual eLRC Refetch] ${message}`),
+      });
+
+      let savedElrc = false;
+      if (elrcRes.result?.elrc) {
+        await fs.promises.writeFile(targetElrcPath, elrcRes.result.elrc, 'utf-8');
+        savedElrc = true;
+      }
+
+      const elrcExists = existingElrcValid || savedElrc;
+      if (elrcExists) {
+        const values: any = { elrcPath: targetElrcPath };
+        if (existingLyrics) {
+          await db.update(lyrics).set(values).where(eq(lyrics.id, existingLyrics.id));
+        } else {
+          await db.insert(lyrics).values({ songId: id, ...values });
+        }
+      }
+
+      return res.json({
+        success: elrcExists,
+        found: elrcExists,
+        hasLrc: existingLrcValid,
+        hasElrc: elrcExists,
+        savedLrc: false,
+        savedElrc,
+        providersSearched: elrcRes.steps.map((step) => step.provider),
+      });
+    }
+
     if (existingLrcValid && existingElrcValid) {
       const values: any = {
         lrcPath: targetLrcPath,
@@ -832,7 +934,6 @@ router.post('/:id/lyrics/refetch', async (req: AuthenticatedRequest, res: any) =
       });
     }
 
-    const leadInMs = await getElrcLineLeadInMsFromDb();
     const result = await fetchSongDualLyrics(song.title, song.artist || '', song.album || undefined, song.duration || undefined, {
       leadInMs,
       needLrc: !existingLrcValid,
@@ -867,7 +968,7 @@ router.post('/:id/lyrics/refetch', async (req: AuthenticatedRequest, res: any) =
     }
 
     return res.json({
-      success: true,
+      success: lrcExists || elrcExists,
       found: lrcExists || elrcExists,
       hasLrc: lrcExists,
       hasElrc: elrcExists,
@@ -879,7 +980,7 @@ router.post('/:id/lyrics/refetch', async (req: AuthenticatedRequest, res: any) =
     console.error(`[Manual Lyrics Refetch] Failed for song ${id}:`, error);
     return res.status(500).json({ error: 'Failed to refetch lyrics' });
   } finally {
-    activeLyricsRefetches.delete(id);
+    activeLyricsRefetches.delete(lockKey);
   }
 });
 
