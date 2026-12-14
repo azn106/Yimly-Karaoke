@@ -86,7 +86,9 @@ export const lyrics = sqliteTable('lyrics', {
   songId: integer('song_id').references(() => songs.id, { onDelete: 'cascade' }).notNull(),
   lrcPath: text('lrc_path'),
   elrcPath: text('elrc_path'),
-});
+}, (table) => ({
+  songIdUnique: uniqueIndex('lyrics_song_id_unique').on(table.songId),
+}));
 
 export const songArtists = sqliteTable('song_artists', {
   id: integer('id').primaryKey({ autoIncrement: true }),

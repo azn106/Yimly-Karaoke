@@ -148,6 +148,37 @@ export async function setupDatabase(migrationsFolderOverride?: string) {
     }
   }
 
+  // Reconcile any legacy duplicate lyrics rows per song_id before migration 0011 adds unique index
+  try {
+    const lyricsTableCheck = await sqlite.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='lyrics';");
+    if (lyricsTableCheck.rows && lyricsTableCheck.rows.length > 0) {
+      const idxList = await sqlite.execute('PRAGMA index_list(lyrics);');
+      const hasUniqueSongIdx = Boolean(idxList.rows?.some((r: any) => r.name === 'lyrics_song_id_unique'));
+      if (!hasUniqueSongIdx) {
+        const colInfo = await sqlite.execute('PRAGMA table_info(lyrics);');
+        const hasElrcCol = Boolean(colInfo.rows?.some((r: any) => r.name === 'elrc_path'));
+        if (!hasElrcCol) {
+          try {
+            const migTable = await sqlite.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='__drizzle_migrations';");
+            if (migTable.rows && migTable.rows.length > 0) {
+              const maxMig = await sqlite.execute('SELECT MAX(created_at) AS max_ts FROM __drizzle_migrations;');
+              const maxTs = Number(maxMig.rows?.[0]?.max_ts ?? 0);
+              if (maxTs >= 1791664950816) {
+                await sqlite.execute('ALTER TABLE lyrics ADD COLUMN elrc_path text;');
+                await sqlite.execute("UPDATE lyrics SET elrc_path = lrc_path, lrc_path = '' WHERE lrc_path LIKE '%.elrc.lrc'");
+              }
+            }
+          } catch {}
+        }
+        const { reconcileDuplicateLyricsRecords } = await import('../lib/lyrics-persistence.js');
+        await reconcileDuplicateLyricsRecords(db, sqlite);
+      }
+    }
+  } catch (reconcileErr) {
+    console.error('Failed to pre-reconcile duplicate lyrics rows before migration:', reconcileErr);
+    throw reconcileErr;
+  }
+
   // Check if migrations folder exists before running migrate to avoid crashing if it's not generated yet
   if (fs.existsSync(migrationsFolder)) {
     try {

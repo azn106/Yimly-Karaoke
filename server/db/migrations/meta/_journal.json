@@ -71,6 +71,13 @@
       "when": 1792000000000,
       "tag": "0009_theaudiodb_artist_artwork",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1793000000000,
+      "tag": "0011_lyrics_song_id_unique",
+      "breakpoints": true
     }
   ]
 }

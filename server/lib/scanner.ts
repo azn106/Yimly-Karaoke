@@ -8,7 +8,14 @@ import { eq, and, or, isNull, isNotNull, inArray, sql } from 'drizzle-orm';
 import * as mm from 'music-metadata';
 import { parseArtists, getOrCreateArtist, syncSongArtists, normalizeMultiArtistsInDatabase, cleanupOrphanedRecords } from './artist-utils.js';
 export { parseArtists, getOrCreateArtist, syncSongArtists, normalizeMultiArtistsInDatabase, cleanupOrphanedRecords };
-import { isLrcContentValid } from './lyrics.js';
+import {
+  clearMatchingLyricsFilePath,
+  isValidLyricsFileContent,
+  mergeSongLyricsPathsNonDestructive,
+  reconcileSongMissingLyricsPaths,
+  upsertSongLyricsFormat,
+  upsertSongLyricsPaths,
+} from './lyrics-persistence.js';
 import { resolveDataDir } from './paths.js';
 
 // Setup artwork cache directory
@@ -401,7 +408,8 @@ async function validateLrcFile(filePath: string): Promise<boolean> {
   try {
     if (!fsSync.existsSync(filePath)) return false;
     const content = await fs.readFile(filePath, 'utf-8');
-    return isLrcContentValid(content);
+    const isElrc = filePath.toLowerCase().endsWith('.elrc.lrc');
+    return isValidLyricsFileContent(content, isElrc ? 'elrc' : 'lrc');
   } catch {
     return false;
   }
@@ -758,31 +766,14 @@ export async function reconcileDuplicateSongs(libraryId: number, filterTitle?: s
           }
         }
 
-        // Merge lyrics records (migrate all valid lyric rows / paths safely)
+        // Merge lyrics records safely using shared non-destructive persistence
         const dupLyrics = await db.select().from(lyrics).where(eq(lyrics.songId, dup.id));
-        const primaryLyrics = await db.select().from(lyrics).where(eq(lyrics.songId, primary.id));
-
-        let primaryLrcRecord = primaryLyrics.length > 0 ? primaryLyrics[0] : null;
-
         for (const dupL of dupLyrics) {
-          if (!primaryLrcRecord) {
-            await db.update(lyrics).set({ songId: primary.id }).where(eq(lyrics.id, dupL.id));
-            primaryLrcRecord = dupL;
-          } else {
-            const updates: any = {};
-            if ((!primaryLrcRecord.lrcPath || primaryLrcRecord.lrcPath.trim().length === 0) && dupL.lrcPath && dupL.lrcPath.trim().length > 0) {
-              updates.lrcPath = dupL.lrcPath;
-              primaryLrcRecord.lrcPath = dupL.lrcPath;
-            }
-            if ((!primaryLrcRecord.elrcPath || primaryLrcRecord.elrcPath.trim().length === 0) && dupL.elrcPath && dupL.elrcPath.trim().length > 0) {
-              updates.elrcPath = dupL.elrcPath;
-              primaryLrcRecord.elrcPath = dupL.elrcPath;
-            }
-            if (Object.keys(updates).length > 0) {
-              await db.update(lyrics).set(updates).where(eq(lyrics.id, primaryLrcRecord.id));
-            }
-            await db.delete(lyrics).where(eq(lyrics.id, dupL.id));
-          }
+          await mergeSongLyricsPathsNonDestructive(primary.id, {
+            lrcPath: dupL.lrcPath,
+            elrcPath: dupL.elrcPath,
+          });
+          await db.delete(lyrics).where(eq(lyrics.id, dupL.id));
         }
 
         // Preserve UNION of all artist relationships
@@ -1001,21 +992,10 @@ export async function importSingleAudioFile(
 
     // 5. Upsert Lyrics if matched
     if (matchedLyrics.lrc || matchedLyrics.elrc) {
-      const existingLrc = await db.select().from(lyrics).where(eq(lyrics.songId, songId)).limit(1);
-      if (existingLrc.length === 0) {
-        await db.insert(lyrics).values({
-          songId,
-          lrcPath: matchedLyrics.lrc || '',
-          elrcPath: matchedLyrics.elrc || null,
-        });
-      } else {
-        const updates: any = {};
-        if (matchedLyrics.lrc) updates.lrcPath = matchedLyrics.lrc;
-        if (matchedLyrics.elrc) updates.elrcPath = matchedLyrics.elrc;
-        if (Object.keys(updates).length > 0) {
-          await db.update(lyrics).set(updates).where(eq(lyrics.id, existingLrc[0].id));
-        }
-      }
+      await upsertSongLyricsPaths(songId, {
+        lrcPath: matchedLyrics.lrc,
+        elrcPath: matchedLyrics.elrc,
+      });
     }
 
     // 6. Backfill artwork for album if newly acquired (never populate artist portrait with track artwork)
@@ -1054,13 +1034,13 @@ export async function importSingleLrcFile(libraryId: number, lrcFullPath: string
     return false;
   }
 
-  if (!isLrcContentValid(content)) {
-    return false;
-  }
-
   const dir = path.dirname(lrcFullPath);
   const name = path.basename(lrcFullPath);
   const isElrc = name.toLowerCase().endsWith('.elrc.lrc');
+  if (!isValidLyricsFileContent(content, isElrc ? 'elrc' : 'lrc')) {
+    return false;
+  }
+
   const extLen = isElrc ? 9 : 4;
   const lrcBase = name.slice(0, -extLen);
   const normLrcBase = normalizeBaseName(lrcBase);
@@ -1102,24 +1082,8 @@ export async function importSingleLrcFile(libraryId: number, lrcFullPath: string
 
   if (!bestMatchSongId) return false;
 
-  const existingLrc = await db.select().from(lyrics).where(eq(lyrics.songId, bestMatchSongId)).limit(1);
-  if (existingLrc.length === 0) {
-    await db.insert(lyrics).values({ 
-      songId: bestMatchSongId, 
-      lrcPath: isElrc ? '' : lrcFullPath,
-      elrcPath: isElrc ? lrcFullPath : null
-    });
-    return true;
-  } else {
-    const updates: any = {};
-    if (isElrc) {
-      updates.elrcPath = lrcFullPath;
-    } else {
-      updates.lrcPath = lrcFullPath;
-    }
-    await db.update(lyrics).set(updates).where(eq(lyrics.id, existingLrc[0].id));
-    return true;
-  }
+  await upsertSongLyricsFormat(bestMatchSongId, isElrc ? 'elrc' : 'lrc', lrcFullPath);
+  return true;
 }
 
 /**
@@ -1135,25 +1099,7 @@ export async function removeSingleFile(libraryId: number, filePath: string): Pro
   const isLrc = lower.endsWith('.elrc.lrc') || ext === '.lrc';
 
   if (isLrc) {
-    // Check if any lyrics record pointed to this file
-    const matchedLyrics = await db.select().from(lyrics).where(or(eq(lyrics.lrcPath, filePath), eq(lyrics.elrcPath, filePath)));
-    for (const l of matchedLyrics) {
-      const isElrcRemove = l.elrcPath === filePath;
-      const isLrcRemove = l.lrcPath === filePath;
-      
-      const updates: any = {};
-      if (isElrcRemove) updates.elrcPath = null;
-      if (isLrcRemove) updates.lrcPath = '';
-      
-      const newElrc = updates.elrcPath === null ? null : l.elrcPath;
-      const newLrc = updates.lrcPath === '' ? '' : l.lrcPath;
-      
-      if ((newElrc === null || newElrc === '') && (newLrc === null || newLrc === '')) {
-        await db.delete(lyrics).where(eq(lyrics.id, l.id));
-      } else {
-        await db.update(lyrics).set(updates).where(eq(lyrics.id, l.id));
-      }
-    }
+    await clearMatchingLyricsFilePath(filePath);
     return;
   }
 
@@ -1388,7 +1334,7 @@ export async function scanLibrary(libraryId: number, dirPath: string) {
         try {
           if (!fsSync.existsSync(lrc.fullPath)) return false;
           const content = fsSync.readFileSync(lrc.fullPath, 'utf-8');
-          return isLrcContentValid(content);
+          return isValidLyricsFileContent(content, lrc.isElrc ? 'elrc' : 'lrc');
         } catch { return false; }
       });
       if (validCandidates.length === 0) return null;
@@ -1431,7 +1377,7 @@ export async function scanLibrary(libraryId: number, dirPath: string) {
       try {
         if (!fsSync.existsSync(lrc.fullPath)) continue;
         const content = fsSync.readFileSync(lrc.fullPath, 'utf-8');
-        if (!isLrcContentValid(content)) continue;
+        if (!isValidLyricsFileContent(content, lrc.isElrc ? 'elrc' : 'lrc')) continue;
       } catch {
         continue;
       }
@@ -1557,21 +1503,10 @@ export async function scanLibrary(libraryId: number, dirPath: string) {
       await syncSongArtists(songId, artistIds);
 
       if (song.lrc || song.elrc) {
-        const existingLrc = await db.select().from(lyrics).where(eq(lyrics.songId, songId)).limit(1);
-        if (existingLrc.length === 0) {
-          await db.insert(lyrics).values({
-            songId,
-            lrcPath: song.lrc || '',
-            elrcPath: song.elrc || null,
-          });
-        } else {
-          const updates: any = {};
-          if (song.lrc) updates.lrcPath = song.lrc;
-          if (song.elrc) updates.elrcPath = song.elrc;
-          if (Object.keys(updates).length > 0) {
-            await db.update(lyrics).set(updates).where(eq(lyrics.id, existingLrc[0].id));
-          }
-        }
+        await upsertSongLyricsPaths(songId, {
+          lrcPath: song.lrc,
+          elrcPath: song.elrc,
+        });
       }
     });
   }
@@ -1611,19 +1546,7 @@ export async function scanLibrary(libraryId: number, dirPath: string) {
     }
 
     if (mainExists || instExists) {
-      const songLyrics = await db.select().from(lyrics).where(eq(lyrics.songId, dbSong.id));
-      for (const lyr of songLyrics) {
-        const lrcExists = lyr.lrcPath && lyr.lrcPath.trim().length > 0 ? fsSync.existsSync(lyr.lrcPath) : false;
-        const elrcExists = lyr.elrcPath && lyr.elrcPath.trim().length > 0 ? fsSync.existsSync(lyr.elrcPath) : false;
-
-        if (!lrcExists && !elrcExists) {
-          await db.delete(lyrics).where(eq(lyrics.id, lyr.id));
-        } else if (!lrcExists && elrcExists && lyr.lrcPath) {
-          await db.update(lyrics).set({ lrcPath: '' }).where(eq(lyrics.id, lyr.id));
-        } else if (lrcExists && !elrcExists && lyr.elrcPath) {
-          await db.update(lyrics).set({ elrcPath: null }).where(eq(lyrics.id, lyr.id));
-        }
-      }
+      await reconcileSongMissingLyricsPaths(dbSong.id);
     }
   }
 

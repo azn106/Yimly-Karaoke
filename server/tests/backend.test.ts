@@ -2649,19 +2649,22 @@ test('Song-Loading Reliability: Multiple lyrics rows merging across artist, play
   }).returning();
   await syncSongArtists(dualSong.id, [art.id]);
 
-  // 3. Insert separate rows in lyrics table: Row 1 has only LRC, Row 2 has only ELRC
-  await db.insert(lyrics).values([
-    {
-      songId: dualSong.id,
-      lrcPath: '/virtual/path/track.lrc',
-      elrcPath: null,
-    },
-    {
-      songId: dualSong.id,
-      lrcPath: '',
-      elrcPath: '/virtual/path/track.elrc.lrc',
-    }
+  // 3. Enforce single-row uniqueness and merge both LRC + eLRC formats concurrently onto one lyrics row
+  const { upsertSongLyricsFormat } = await import('../lib/lyrics-persistence.js');
+  await Promise.all([
+    upsertSongLyricsFormat(dualSong.id, 'lrc', '/virtual/path/track.lrc'),
+    upsertSongLyricsFormat(dualSong.id, 'elrc', '/virtual/path/track.elrc.lrc'),
   ]);
+  await assert.rejects(
+    () =>
+      db.insert(lyrics).values({
+        songId: dualSong.id,
+        lrcPath: '/virtual/path/duplicate.lrc',
+        elrcPath: null,
+      }),
+    (err: any) => /UNIQUE constraint failed|SQLITE_CONSTRAINT/i.test(String(err?.cause?.message || err?.message || err)),
+    'lyrics.song_id unique constraint must reject duplicate lyrics rows for the same song'
+  );
 
   // 4. Create a public playlist containing this song
   const createPlRes = await fetch(`${baseUrl}/api/playlists`, {

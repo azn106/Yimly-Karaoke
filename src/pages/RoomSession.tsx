@@ -9,6 +9,13 @@ import {
   insertSearchTextAtCursor,
   backspaceSearchTextAtCursor,
 } from '../components/CompactSearchKeyboard';
+import {
+  detectLibraryKeyboardMode,
+  getLibraryKeyboardModePreference,
+  LIBRARY_KEYBOARD_MODE_STORAGE_KEY,
+  saveLibraryKeyboardModePreference,
+  type LibraryKeyboardMode,
+} from '../utils/libraryKeyboardMode';
 import { 
   getLyricsSettings, 
   fetchServerLyricsSettings,
@@ -231,6 +238,10 @@ export default function RoomSession() {
   const [availableSongs, setAvailableSongs] = useState<SongItem[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [showLibraryKeyboard, setShowLibraryKeyboard] = useState(false);
+  const [keyboardModePreference, setKeyboardModePreference] = useState<LibraryKeyboardMode>(getLibraryKeyboardModePreference);
+  const [detectedKeyboardMode, setDetectedKeyboardMode] = useState<'ui' | 'system'>(detectLibraryKeyboardMode);
+  const resolvedKeyboardMode = keyboardModePreference === 'auto' ? detectedKeyboardMode : keyboardModePreference;
+  const usesUiKeyboard = resolvedKeyboardMode === 'ui';
   const [searchSubmitNonce, setSearchSubmitNonce] = useState(0);
   const immediateSearchSubmitRef = useRef(false);
   const lastCompletedSearchQueryRef = useRef('');
@@ -320,6 +331,54 @@ export default function RoomSession() {
       }
     }
   }, []);
+
+  // Keep automatic device classification current when the browser's input capabilities change.
+  useEffect(() => {
+    const refreshDeviceMode = () => setDetectedKeyboardMode(detectLibraryKeyboardMode());
+    const mediaQueries = ['(pointer: coarse)', '(pointer: fine)', '(pointer: none)']
+      .map(query => {
+        try { return window.matchMedia(query); } catch { return null; }
+      })
+      .filter((query): query is MediaQueryList => Boolean(query));
+
+    for (const query of mediaQueries) {
+      if (typeof query.addEventListener === 'function') query.addEventListener('change', refreshDeviceMode);
+      else query.addListener?.(refreshDeviceMode);
+    }
+    window.addEventListener('resize', refreshDeviceMode);
+
+    const refreshPreference = (event: StorageEvent) => {
+      if (!event.key || event.key === LIBRARY_KEYBOARD_MODE_STORAGE_KEY) {
+        setKeyboardModePreference(getLibraryKeyboardModePreference());
+      }
+    };
+    window.addEventListener('storage', refreshPreference);
+
+    return () => {
+      for (const query of mediaQueries) {
+        if (typeof query.removeEventListener === 'function') query.removeEventListener('change', refreshDeviceMode);
+        else query.removeListener?.(refreshDeviceMode);
+      }
+      window.removeEventListener('resize', refreshDeviceMode);
+      window.removeEventListener('storage', refreshPreference);
+    };
+  }, []);
+
+  const handleKeyboardModePreferenceChange = (mode: LibraryKeyboardMode) => {
+    setKeyboardModePreference(mode);
+    saveLibraryKeyboardModePreference(mode);
+    if (mode === 'system') {
+      setShowLibraryKeyboard(false);
+      focusKeyboardOnOpenRef.current = false;
+    }
+  };
+
+  useEffect(() => {
+    if (!usesUiKeyboard) {
+      setShowLibraryKeyboard(false);
+      focusKeyboardOnOpenRef.current = false;
+    }
+  }, [usesUiKeyboard]);
 
   // Ensure the on-screen keyboard always closes when the Add Songs panel closes
   useEffect(() => {
@@ -534,13 +593,14 @@ export default function RoomSession() {
 
   useEffect(() => {
     if (showLibrary) {
+      if (usesUiKeyboard) setShowLibraryKeyboard(true);
       const t = setTimeout(() => {
         const searchInput = document.querySelector<HTMLElement>('[data-tv-id="library-search"]');
         if (searchInput) safeFocus(searchInput);
       }, 50);
       return () => clearTimeout(t);
     }
-  }, [showLibrary, safeFocus]);
+  }, [showLibrary, usesUiKeyboard, safeFocus]);
 
   // Focus restoration on modal / popover close
   const prevShowLibraryRef = useRef(showLibrary);
@@ -682,6 +742,7 @@ export default function RoomSession() {
         if (showLibrary && activeEl && activeEl === searchInputRef.current) {
           if (
             !showLibraryKeyboard &&
+            usesUiKeyboard &&
             (isExplicitRemoteSelect || (isEnterKey && !typedWithPhysicalKeyRef.current))
           ) {
             e.preventDefault();
@@ -689,7 +750,7 @@ export default function RoomSession() {
             setShowLibraryKeyboard(true);
             return;
           }
-          if (showLibraryKeyboard && isExplicitRemoteSelect) {
+          if (showLibraryKeyboard && usesUiKeyboard && isExplicitRemoteSelect) {
             e.preventDefault();
             const firstKey = document.querySelector<HTMLElement>('[data-tv-id="kb-key-q"]');
             if (firstKey) safeFocus(firstKey);
@@ -723,6 +784,9 @@ export default function RoomSession() {
       // 3. Handle D-pad Spatial Navigation
       if (isDpad) {
         const activeEl = (document.activeElement as HTMLElement) || document.body;
+
+        // Let native selects handle D-pad option changes for the keyboard override.
+        if (activeEl.tagName === 'SELECT') return;
 
         // Allow range slider native left/right adjustment
         if (activeEl.tagName === 'INPUT' && (activeEl as HTMLInputElement).type === 'range') {
@@ -849,7 +913,7 @@ export default function RoomSession() {
     // Capture remote key events before nested controls or browser handlers can swallow them.
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [isHost, showEndSessionModal, showSessionInfoModal, showLibrary, showLibraryKeyboard, handleSearchSubmit, safeFocus]);
+  }, [isHost, showEndSessionModal, showSessionInfoModal, showLibrary, showLibraryKeyboard, usesUiKeyboard, handleSearchSubmit, safeFocus]);
 
   // Feature detect if native Element Fullscreen API is available
   const isNativeFullscreenSupported = () => {
@@ -2954,6 +3018,18 @@ export default function RoomSession() {
                   <p className="text-[11px] text-zinc-400 truncate hidden sm:block [@media(orientation:landscape)_and_(max-height:500px)]:hidden">Search and queue songs to the live room</p>
                 </div>
               </div>
+              <select
+                data-tv-id="library-keyboard-mode"
+                aria-label="Search keyboard mode"
+                value={keyboardModePreference}
+                onChange={(event) => handleKeyboardModePreferenceChange(event.target.value as LibraryKeyboardMode)}
+                className="max-w-[112px] bg-[#181926] border border-white/10 rounded-lg px-2 py-1.5 text-[10px] sm:text-xs text-zinc-300 focus:outline-none focus:ring-2 focus:ring-[#F472B6]"
+                title="Choose automatic, on-screen, or system keyboard"
+              >
+                <option value="auto">Keyboard: Auto</option>
+                <option value="ui">On-screen</option>
+                <option value="system">System</option>
+              </select>
               <button 
                 data-tv-id="library-close"
                 onClick={() => setShowLibrary(false)}
@@ -2978,9 +3054,12 @@ export default function RoomSession() {
                   ref={searchInputRef}
                   data-tv-id="library-search"
                   type="text"
+                  inputMode={usesUiKeyboard ? 'none' : 'search'}
                   placeholder="Search song title, artist, or album..."
                   value={searchQuery}
-                  onClick={() => setShowLibraryKeyboard(true)}
+                  onClick={() => {
+                    if (usesUiKeyboard) setShowLibraryKeyboard(true);
+                  }}
                   onChange={(e) => {
                     const nextVal = e.target.value;
                     if (!nextVal) {
@@ -2995,7 +3074,7 @@ export default function RoomSession() {
                 />
               </form>
 
-              {showLibraryKeyboard && (
+              {usesUiKeyboard && showLibraryKeyboard && (
                 <CompactSearchKeyboard
                   containerRef={keyboardContainerRef}
                   onKeyPress={handleVirtualKeyPress}
