@@ -34,6 +34,8 @@ const { fetchKugouLyrics } = await import('../lyrics/kugou.js');
 const { fetchLrclibLyrics } = await import('../lyrics/lrclibAdapter.js');
 const { fetchLrclibDetailed, isLrcContentValid } = await import('../lib/lyrics.js');
 const { fetchSongDualLyrics, fetchUnifiedElrc, fetchUnifiedLrc } = await import('../lyrics/manager.js');
+const { getMusixmatchToken, clearPersistedToken, getMusixmatchTokenCachePath } = await import('../musixmatch.js');
+const { computeWordIntervals, calculateWordProgress } = await import('../../src/utils/lyricsProgress.js');
 
 const SAMPLE_SYNCED_LRC = `[00:10.00]Closing time, open all the doors
 [00:15.50]And let you out into the world
@@ -837,4 +839,238 @@ test('Lyrics Retrieval Audit & Fix Verification Suite', async (t) => {
       server.close();
     }
   });
+
+  await t.test('Case 11: eLRC provider search fallbacks (NetEase cloudsearch, QQ client_search_cp, Kugou mobileservice) & Musixmatch placeholder rejection', async () => {
+    // 11A. NetEase EAPI returns code 405 rate limit -> falls back to cloudsearch/pc and retrieves YRC
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('interface.music.163.com/eapi/search/song/list/page')) {
+        return jsonResponse({ code: 405, msg: '操作频繁，请稍候再试' });
+      }
+      if (url.includes('music.163.com/api/cloudsearch/pc')) {
+        return jsonResponse({
+          code: 200,
+          result: {
+            songs: [
+              { id: 19157048, name: 'Closing Time', ar: [{ name: 'Semisonic' }], dt: 274000 },
+            ],
+          },
+        });
+      }
+      if (url.includes('interface.music.163.com/eapi/song/lyric/v1')) {
+        return jsonResponse({ code: 200, yrc: { lyric: SAMPLE_YRC }, lrc: { lyric: SAMPLE_SYNCED_LRC } });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const neteaseRes = await fetchNeteaseLyrics('Closing Time', 'Semisonic', { duration: 274 });
+    assert.strictEqual(neteaseRes.success, true);
+    assert.strictEqual(neteaseRes.format, 'YRC');
+    assert.ok(neteaseRes.elrc?.includes('<00:10.00>'));
+
+    // 11B. QQ Music DoSearchForQQMusicLite returns empty (code 2001/oversea_switch) -> falls back to client_search_cp and decrypts QRC
+    resetQQSessionCacheForTests();
+    const encryptedQrcHex = encodeQrcHex(`<Lyric_1 LyricType="1" LyricContent="[10000,4000]Clo(10000,500)sing (10500,500)time (11000,1000)open (12000,1000)all (13000,1000)doors\n[15000,4000]And (15000,500)let (15500,500)you (16000,1000)out (17000,1000)in (18000,1000)world\n[20000,4000]Turn (20000,500)all (20500,500)of (21000,1000)the (22000,1000)lights\n[25000,4000]Over (25000,500)every (25500,500)boy (26000,1000)and (27000,1000)girl"/>`);
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('c.y.qq.com/soso/fcgi-bin/client_search_cp')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            song: {
+              list: [
+                { songid: 97773, songmid: '000MFBrJ0WUpXD', songname: 'Closing Time', singer: [{ name: 'Semisonic' }], interval: 274 },
+              ],
+            },
+          },
+        });
+      }
+      const body = JSON.parse(String(init?.body || '{}'));
+      const method = body?.request?.method;
+      if (method === 'GetSession') {
+        return jsonResponse({ request: { data: { session: { uid: '0', sid: '0', userip: '' } } } });
+      }
+      if (method === 'DoSearchForQQMusicLite') {
+        return jsonResponse({ request: { code: 2001, data: { body: { item_song: [] } } } });
+      }
+      if (method === 'GetPlayLyricInfo') {
+        return jsonResponse({ request: { data: { lyric: encryptedQrcHex } } });
+      }
+      throw new Error(`Unexpected URL/method: ${url} / ${method}`);
+    }) as typeof fetch;
+
+    const qqRes = await fetchQQMusicLyrics('Closing Time', 'Semisonic', { duration: 274 });
+    assert.strictEqual(qqRes.success, true);
+    assert.strictEqual(qqRes.format, 'QRC');
+    assert.ok(qqRes.elrc?.includes('<00:10.00>'));
+
+    // 11C. Kugou mobilecdn throws TLS SAN error -> falls back to HTTPS mobileservice.kugou.com and decrypts KRC
+    const krcB64 = encodeKrcBase64(SAMPLE_KRC);
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith('https://mobilecdn.kugou.com/')) {
+        throw new Error('ERR_TLS_CERT_ALTNAME_INVALID');
+      }
+      if (url.startsWith('https://mobileservice.kugou.com/')) {
+        return jsonResponse({
+          status: 1,
+          data: {
+            info: [
+              { hash: '185ab5a2e561f7de7ebb90eeff17c80c', songname: 'Closing Time', singername: 'semisonic', duration: 273 },
+            ],
+          },
+        });
+      }
+      if (url.startsWith('https://lyrics.kugou.com/v1/search')) {
+        return jsonResponse({ candidates: [{ id: '123', accesskey: 'abc' }] });
+      }
+      if (url.startsWith('https://lyrics.kugou.com/download')) {
+        return jsonResponse({ content: krcB64 });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const kugouRes = await fetchKugouLyrics('Closing Time', 'Semisonic', { duration: 274 });
+    assert.strictEqual(kugouRes.success, true);
+    assert.strictEqual(kugouRes.format, 'KRC');
+    assert.ok(kugouRes.elrc?.includes('<00:10.00>'));
+
+    // 11D. Musixmatch must reject and purge all-zero placeholder tokens (never cache 0000... to disk)
+    clearPersistedToken();
+    const tokenCachePath = getMusixmatchTokenCachePath();
+    fs.mkdirSync(path.dirname(tokenCachePath), { recursive: true });
+    fs.writeFileSync(tokenCachePath, JSON.stringify({
+      token: '00000000000000000000000000000000000000000000000000000000',
+      expiresAt: Date.now() + 3600000,
+    }));
+
+    globalThis.fetch = (async () => jsonResponse({
+      message: {
+        header: { status_code: 200 },
+        body: { user_token: '00000000000000000000000000000000000000000000000000000000' },
+      },
+    })) as typeof fetch;
+
+    await assert.rejects(
+      () => getMusixmatchToken(false),
+      /placeholder token/i
+    );
+    assert.strictEqual(fs.existsSync(tokenCachePath), false, 'Poisoned all-zero token cache must be deleted');
+  });
+
+  await t.test('Case 12: Coexistence of .lrc & .elrc.lrc via API + word-level karaoke highlighting progress', async () => {
+    const libDir = path.join(testDataDir, 'elrc_coexist_lib');
+    fs.mkdirSync(libDir, { recursive: true });
+    const [lib] = await db.insert(libraries).values({
+      name: 'eLRC Coexistence Library',
+      path: libDir,
+      lastScan: new Date(),
+    }).returning();
+    const [artistRow] = await db.insert(artists).values({ name: 'The Weeknd' }).returning();
+    const audioPath = path.join(libDir, 'Blinding Lights.mp3');
+    const lrcPath = path.join(libDir, 'Blinding Lights.lrc');
+    const elrcPath = path.join(libDir, 'Blinding Lights.elrc.lrc');
+    fs.writeFileSync(audioPath, 'dummy-mp3-bytes');
+
+    const [songRow] = await db.insert(songs).values({
+      libraryId: lib.id,
+      artistId: artistRow.id,
+      title: 'Blinding Lights',
+      mainAudioPath: audioPath,
+      duration: 200,
+      variant: 'original',
+    }).returning();
+
+    const hashedPassword = await bcrypt.hash('password123', 10);
+    const [user] = await db.insert(users).values({
+      username: 'elrc_coexist_tester',
+      password: hashedPassword,
+      role: 'administrator',
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }).returning();
+    const token = jwt.sign({ id: user.id, username: user.username, role: user.role }, JWT_SECRET);
+
+    const app = express();
+    app.use(express.json());
+    app.use(cookieParser());
+    const songsRoutes = (await import('../routes/songs.js')).default;
+    app.use('/api/songs', songsRoutes);
+    const server = http.createServer(app);
+    await new Promise<void>(resolve => server.listen(0, resolve));
+    const address = server.address() as any;
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    try {
+      // Provider chain has LRCLIB first for .lrc, followed by NetEase cloudsearch fallback for .elrc.lrc
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith(baseUrl)) return originalFetch(input, init);
+        if (url.startsWith('https://lrclib.net/api/get')) {
+          return jsonResponse({
+            id: 300111,
+            trackName: 'Blinding Lights',
+            artistName: 'The Weeknd',
+            duration: 200,
+            instrumental: false,
+            syncedLyrics: SAMPLE_SYNCED_LRC,
+          });
+        }
+        if (url.includes('interface.music.163.com/eapi/search/song/list/page')) {
+          return jsonResponse({ code: 405, msg: 'rate limited' });
+        }
+        if (url.includes('music.163.com/api/cloudsearch/pc')) {
+          return jsonResponse({
+            code: 200,
+            result: { songs: [{ id: 1406633327, name: 'Blinding Lights', ar: [{ name: 'The Weeknd' }], dt: 200000 }] },
+          });
+        }
+        if (url.includes('interface.music.163.com/eapi/song/lyric/v1')) {
+          return jsonResponse({ code: 200, yrc: { lyric: SAMPLE_YRC }, lrc: { lyric: SAMPLE_SYNCED_LRC } });
+        }
+        return jsonResponse({ code: 200, data: { resources: [], info: [], lists: [] } });
+      }) as typeof fetch;
+
+      const refetchRes = await originalFetch(`${baseUrl}/api/songs/${songRow.id}/lyrics/refetch`, {
+        method: 'POST',
+        headers: { Cookie: `yimly_token=${token}` },
+      });
+      assert.strictEqual(refetchRes.status, 200);
+      const refetchBody: any = await refetchRes.json();
+      assert.strictEqual(refetchBody.hasLrc, true);
+      assert.strictEqual(refetchBody.hasElrc, true);
+      assert.strictEqual(fs.existsSync(lrcPath), true);
+      assert.strictEqual(fs.existsSync(elrcPath), true);
+
+      // Verify both formats are served cleanly and independently
+      const elrcResp = await originalFetch(`${baseUrl}/api/songs/${songRow.id}/lyrics?format=elrc`, {
+        headers: { Cookie: `yimly_token=${token}` },
+      });
+      const lrcResp = await originalFetch(`${baseUrl}/api/songs/${songRow.id}/lyrics?format=lrc`, {
+        headers: { Cookie: `yimly_token=${token}` },
+      });
+      assert.strictEqual(elrcResp.status, 200);
+      assert.strictEqual(lrcResp.status, 200);
+      const elrcText = await elrcResp.text();
+      const lrcText = await lrcResp.text();
+      assert.ok(elrcText.includes('<00:10.00>'), 'eLRC file must preserve word-level timestamps');
+      assert.ok(!lrcText.includes('<00:10.00>'), 'Standard LRC file must remain line-synced');
+
+      // Verify progressive left-to-right word highlighting works on retrieved eLRC
+      const firstLineWords = [
+        { text: 'Clo', start: 10.0 },
+        { text: 'sing', start: 10.6 },
+        { text: 'time', start: 11.2 },
+      ];
+      const intervals = computeWordIntervals(firstLineWords);
+      const progressMid = calculateWordProgress(firstLineWords, intervals, 10.9, true, false, false);
+      assert.strictEqual(progressMid[0], 100);
+      assert.ok(progressMid[1] > 0 && progressMid[1] < 100);
+      assert.strictEqual(progressMid[2], 0);
+    } finally {
+      server.close();
+    }
+  });
 });
+

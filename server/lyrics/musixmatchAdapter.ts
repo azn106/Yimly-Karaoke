@@ -1,4 +1,4 @@
-import { fetchElrc, fetchLrc, matchTrack, fetchSubtitleLrc } from '../musixmatch.js';
+import { fetchElrc, fetchLrc } from '../musixmatch.js';
 import { RawLyricResult, FetchLyricOptions } from './types.js';
 
 /**
@@ -22,15 +22,8 @@ export async function fetchMusixmatchLyrics(
       options?.leadInMs
     );
 
-    if (elrcRes.success && elrcRes.elrc) {
+    if (elrcRes.success && elrcRes.elrc && /<\d{1,3}:\d{2}(?:\.\d{1,3})?>/.test(elrcRes.elrc)) {
       log(`[Musixmatch] Richsync (word-synced) retrieved successfully.`);
-
-      // Also try fetching standard LRC subtitle
-      let standardLrc: string | undefined;
-      try {
-        const subRes = await fetchSubtitleLrc(title, artist);
-        if (subRes) standardLrc = subRes;
-      } catch {}
 
       return {
         success: true,
@@ -39,7 +32,6 @@ export async function fetchMusixmatchLyrics(
         trackTitle: title,
         trackArtist: artist,
         elrc: elrcRes.elrc,
-        lrc: standardLrc,
       };
     }
 
@@ -47,7 +39,9 @@ export async function fetchMusixmatchLyrics(
       success: false,
       source: 'musixmatch',
       format: 'Richsync',
-      error: elrcRes.error || 'Richsync not available',
+      error: elrcRes.success
+        ? 'Musixmatch Richsync lacked word-level timestamps'
+        : (elrcRes.error || 'Richsync not available'),
     };
   } catch (err: any) {
     log(`[Musixmatch] Error: ${err.message}`);

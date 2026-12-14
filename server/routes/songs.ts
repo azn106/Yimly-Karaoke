@@ -808,9 +808,35 @@ router.post('/:id/lyrics/refetch', async (req: AuthenticatedRequest, res: any) =
     const targetLrcPath = existingLrcPath || lrcPath;
     const targetElrcPath = existingElrcPath || elrcPath;
 
+    if (existingLrcValid && existingElrcValid) {
+      const values: any = {
+        lrcPath: targetLrcPath,
+        elrcPath: targetElrcPath,
+      };
+      if (existingLyrics) {
+        if (existingLyrics.lrcPath !== targetLrcPath || existingLyrics.elrcPath !== targetElrcPath) {
+          await db.update(lyrics).set(values).where(eq(lyrics.id, existingLyrics.id));
+        }
+      } else {
+        await db.insert(lyrics).values({ songId: id, ...values });
+      }
+
+      return res.json({
+        success: true,
+        found: true,
+        hasLrc: true,
+        hasElrc: true,
+        savedLrc: false,
+        savedElrc: false,
+        providersSearched: [],
+      });
+    }
+
     const leadInMs = await getElrcLineLeadInMsFromDb();
     const result = await fetchSongDualLyrics(song.title, song.artist || '', song.album || undefined, song.duration || undefined, {
       leadInMs,
+      needLrc: !existingLrcValid,
+      needElrc: !existingElrcValid,
       onLog: (message) => console.log(`[Manual Lyrics Refetch] ${message}`),
     });
 

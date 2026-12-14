@@ -15,13 +15,23 @@ export function getMusixmatchTokenCachePath(): string {
   return path.join(resolveDataDir(), '.musixmatch_token');
 }
 
+function isValidMusixmatchToken(token: unknown): token is string {
+  if (typeof token !== 'string') return false;
+  const trimmed = token.trim();
+  return trimmed.length > 0 && !/^0+$/.test(trimmed);
+}
+
 function loadPersistedToken(): { token: string; expiresAt: number } | null {
   try {
     const cacheFile = getMusixmatchTokenCachePath();
     if (fs.existsSync(cacheFile)) {
       const data = JSON.parse(fs.readFileSync(cacheFile, 'utf-8'));
-      if (data.token && (data.expiresAt ? Date.now() < data.expiresAt : true)) {
-        return data;
+      if (!isValidMusixmatchToken(data?.token)) {
+        try { fs.unlinkSync(cacheFile); } catch {}
+        return null;
+      }
+      if (data.expiresAt ? Date.now() < data.expiresAt : true) {
+        return { token: data.token.trim(), expiresAt: data.expiresAt };
       }
     }
   } catch {}
@@ -119,7 +129,7 @@ export async function getMusixmatchToken(forceRefresh = false): Promise<string> 
 
   // Check if token is in environment (only when not forceRefresh)
   const envToken = process.env.MUSIXMATCH_USER_TOKEN || process.env.MUSIXMATCH_TOKEN;
-  if (envToken && !forceRefresh) {
+  if (isValidMusixmatchToken(envToken) && !forceRefresh) {
     cachedToken = envToken.trim();
     tokenExpiresAt = now + 7 * 24 * 60 * 60 * 1000;
     savePersistedToken(cachedToken, tokenExpiresAt);
@@ -157,8 +167,11 @@ export async function getMusixmatchToken(forceRefresh = false): Promise<string> 
   const body = data.message?.body;
   const token = body?.user_token;
 
-  if (!token) {
-    const hint = data.message?.header?.hint || 'unknown';
+  if (!isValidMusixmatchToken(token)) {
+    const isPlaceholder = typeof token === 'string' && /^0+$/.test(token.trim());
+    const hint = isPlaceholder
+      ? 'all-zero placeholder token (anonymous/bot access blocked)'
+      : (data.message?.header?.hint || 'unknown');
     if (!forceRefresh) {
       const persisted = loadPersistedToken();
       if (persisted?.token) {
@@ -167,13 +180,13 @@ export async function getMusixmatchToken(forceRefresh = false): Promise<string> 
         return cachedToken;
       }
     }
-    throw new Error(`Failed to acquire Musixmatch token (hint: ${hint})`);
+    throw new Error(`Failed to acquire valid Musixmatch token (${hint})`);
   }
 
-  cachedToken = token;
+  cachedToken = token.trim();
   tokenExpiresAt = now + 24 * 60 * 60 * 1000;
   savePersistedToken(cachedToken, tokenExpiresAt);
-  return token;
+  return cachedToken;
 }
 
 /**
@@ -278,17 +291,17 @@ async function apiGet(
 /**
  * Matches a track on Musixmatch using exact matcher.track.get (title + artist, no album, no duration)
  */
-export async function matchTrack(
+async function matchTrackWithDiagnostic(
   title: string,
   artist: string,
   _album?: string,
   _duration?: number
-): Promise<TrackMatch | null> {
+): Promise<{ track: TrackMatch | null; error?: string }> {
   const trimmedTitle = title.trim();
   const trimmedArtist = artist.trim();
 
   if (!trimmedTitle || !trimmedArtist) {
-    return null;
+    return { track: null, error: 'Missing title or artist for Musixmatch match' };
   }
 
   console.log(`[DEBUG] matcher.track title="${trimmedTitle}" artist="${trimmedArtist}"`);
@@ -304,21 +317,39 @@ export async function matchTrack(
       const track = data.message.body.track;
       console.log(`[DEBUG] matcher.track returned track_id=${track.track_id}`);
       return {
-        trackId: track.track_id,
-        trackName: track.track_name || trimmedTitle,
-        artistName: track.artist_name || trimmedArtist,
-        hasRichsync: Boolean(track.has_richsync === 1 || track.has_richsync === true),
-        hasSubtitles: Boolean(track.has_subtitles === 1 || track.has_subtitles === true),
-        duration: track.track_length,
+        track: {
+          trackId: track.track_id,
+          trackName: track.track_name || trimmedTitle,
+          artistName: track.artist_name || trimmedArtist,
+          hasRichsync: Boolean(track.has_richsync === 1 || track.has_richsync === true),
+          hasSubtitles: Boolean(track.has_subtitles === 1 || track.has_subtitles === true),
+          duration: track.track_length,
+        },
       };
-    } else {
-      console.log(`[DEBUG] matcher_track failed`);
     }
-  } catch (err: any) {
-    console.log(`[DEBUG] matcher_track failed: ${err.message}`);
-  }
 
-  return null;
+    const status = header?.status_code;
+    const hint = header?.hint ? ` (${header.hint})` : '';
+    const errorMsg = status && status !== 200 && status !== 404
+      ? `Musixmatch matcher.track.get failed with status ${status}${hint}`
+      : 'Track not found on Musixmatch';
+    console.log(`[DEBUG] matcher_track failed: ${errorMsg}`);
+    return { track: null, error: errorMsg };
+  } catch (err: any) {
+    const errorMsg = err?.message || 'Musixmatch matcher.track.get request failed';
+    console.log(`[DEBUG] matcher_track failed: ${errorMsg}`);
+    return { track: null, error: errorMsg };
+  }
+}
+
+export async function matchTrack(
+  title: string,
+  artist: string,
+  album?: string,
+  duration?: number
+): Promise<TrackMatch | null> {
+  const res = await matchTrackWithDiagnostic(title, artist, album, duration);
+  return res.track;
 }
 
 export function renderRichsyncToElrc(lines: RichsyncLine[], leadInMs?: number): string | null {
@@ -400,7 +431,10 @@ export function renderRichsyncToElrc(lines: RichsyncLine[], leadInMs?: number): 
 /**
  * Retrieves Richsync for exact trackId and formats it to eLRC (no duration filtering)
  */
-export async function fetchRichsync(trackId: number, leadInMs?: number): Promise<string | null> {
+async function fetchRichsyncWithDiagnostic(
+  trackId: number,
+  leadInMs?: number
+): Promise<{ elrc: string | null; error?: string }> {
   console.log(`[DEBUG] track.richsync.get track_id=${trackId}`);
 
   try {
@@ -410,14 +444,18 @@ export async function fetchRichsync(trackId: number, leadInMs?: number): Promise
 
     const header = data.message?.header;
     if (header?.status_code !== 200) {
-      console.log(`[DEBUG] track_richsync failed`);
-      return null;
+      const hint = header?.hint ? ` (${header.hint})` : '';
+      const errorMsg = header?.status_code && header.status_code !== 404
+        ? `Musixmatch track.richsync.get failed with status ${header.status_code}${hint}`
+        : 'Richsync not available for this track';
+      console.log(`[DEBUG] track_richsync failed: ${errorMsg}`);
+      return { elrc: null, error: errorMsg };
     }
 
     let body = data.message?.body?.richsync?.richsync_body;
     if (!body) {
-      console.log(`[DEBUG] track_richsync failed`);
-      return null;
+      console.log(`[DEBUG] track_richsync failed: empty richsync_body`);
+      return { elrc: null, error: 'Richsync not available for this track' };
     }
 
     if (typeof body === 'string') {
@@ -425,36 +463,42 @@ export async function fetchRichsync(trackId: number, leadInMs?: number): Promise
         body = JSON.parse(body);
       } catch {
         console.log(`[DEBUG] richsync line parse failed`);
-        return null;
+        return { elrc: null, error: 'Richsync response contained invalid JSON' };
       }
     }
 
     const elrc = renderRichsyncToElrc(body, leadInMs);
     if (elrc) {
       console.log(`[DEBUG] Richsync returned successfully`);
-      return elrc;
+      return { elrc };
     } else {
       console.log(`[DEBUG] richsync line parse failed`);
-      return null;
+      return { elrc: null, error: 'Richsync payload contained no valid timed lines' };
     }
   } catch (err: any) {
-    console.log(`[DEBUG] track_richsync failed: ${err.message}`);
-    return null;
+    const errorMsg = err?.message || 'Musixmatch track.richsync.get request failed';
+    console.log(`[DEBUG] track_richsync failed: ${errorMsg}`);
+    return { elrc: null, error: errorMsg };
   }
+}
+
+export async function fetchRichsync(trackId: number, leadInMs?: number): Promise<string | null> {
+  const res = await fetchRichsyncWithDiagnostic(trackId, leadInMs);
+  return res.elrc;
 }
 
 /**
  * Retrieves standard synchronized subtitle (.lrc) for a track using matcher.subtitle.get
  */
-export async function fetchSubtitleLrc(
+async function fetchSubtitleLrcWithDiagnostic(
   title: string,
   artist: string
-): Promise<string | null> {
+): Promise<{ lrc: string | null; error?: string }> {
   const trimmedTitle = title.trim();
   const trimmedArtist = artist.trim();
 
   if (!trimmedTitle || !trimmedArtist) {
-    return null;
+    return { lrc: null, error: 'Missing title or artist for Musixmatch subtitle lookup' };
   }
 
   console.log(`[DEBUG] matcher.subtitle title="${trimmedTitle}" artist="${trimmedArtist}"`);
@@ -468,25 +512,40 @@ export async function fetchSubtitleLrc(
 
     const header = data.message?.header;
     if (header?.status_code !== 200) {
-      console.log(`[DEBUG] matcher_subtitle failed`);
-      return null;
+      const hint = header?.hint ? ` (${header.hint})` : '';
+      const errorMsg = header?.status_code && header.status_code !== 404
+        ? `Musixmatch matcher.subtitle.get failed with status ${header.status_code}${hint}`
+        : 'Standard LRC subtitle not available on Musixmatch';
+      console.log(`[DEBUG] matcher_subtitle failed: ${errorMsg}`);
+      return { lrc: null, error: errorMsg };
     }
 
     const body = data.message?.body?.subtitle?.subtitle_body;
     if (body && typeof body === 'string') {
       const trimmed = body.trim();
-      if (trimmed.includes('[') && trimmed.includes(']')) {
+      if (/\[\d{1,3}:\d{2}(?:\.\d{1,3})?\]/.test(trimmed)) {
         console.log(`[DEBUG] Standard subtitle returned successfully`);
-        return trimmed;
+        return { lrc: trimmed };
       }
+      console.log(`[DEBUG] matcher_subtitle returned non-timestamped payload`);
+      return { lrc: null, error: 'Musixmatch subtitle payload lacked valid LRC timestamps' };
     }
 
-    console.log(`[DEBUG] matcher_subtitle failed`);
-    return null;
+    console.log(`[DEBUG] matcher_subtitle failed: empty subtitle_body`);
+    return { lrc: null, error: 'Standard LRC subtitle not available on Musixmatch' };
   } catch (err: any) {
-    console.log(`[DEBUG] matcher_subtitle failed: ${err.message}`);
-    return null;
+    const errorMsg = err?.message || 'Musixmatch matcher.subtitle.get request failed';
+    console.log(`[DEBUG] matcher_subtitle failed: ${errorMsg}`);
+    return { lrc: null, error: errorMsg };
   }
+}
+
+export async function fetchSubtitleLrc(
+  title: string,
+  artist: string
+): Promise<string | null> {
+  const res = await fetchSubtitleLrcWithDiagnostic(title, artist);
+  return res.lrc;
 }
 
 /**
@@ -500,17 +559,17 @@ export async function fetchElrc(
   leadInMs?: number
 ): Promise<{ success: boolean; elrc?: string; error?: string }> {
   try {
-    const track = await matchTrack(title, artist, album, duration);
-    if (!track) {
-      return { success: false, error: 'Track not found on Musixmatch' };
+    const matchRes = await matchTrackWithDiagnostic(title, artist, album, duration);
+    if (!matchRes.track) {
+      return { success: false, error: matchRes.error || 'Track not found on Musixmatch' };
     }
 
-    const elrc = await fetchRichsync(track.trackId, leadInMs);
-    if (!elrc) {
-      return { success: false, error: 'Richsync not available for this track' };
+    const richsyncRes = await fetchRichsyncWithDiagnostic(matchRes.track.trackId, leadInMs);
+    if (!richsyncRes.elrc) {
+      return { success: false, error: richsyncRes.error || 'Richsync not available for this track' };
     }
 
-    return { success: true, elrc };
+    return { success: true, elrc: richsyncRes.elrc };
   } catch (err: any) {
     return { success: false, error: err.message || 'Unknown Richsync error' };
   }
@@ -526,12 +585,12 @@ export async function fetchLrc(
   _duration?: number
 ): Promise<{ success: boolean; lrc?: string; error?: string }> {
   try {
-    const lrc = await fetchSubtitleLrc(title, artist);
-    if (!lrc) {
-      return { success: false, error: 'Standard LRC subtitle not available on Musixmatch' };
+    const subRes = await fetchSubtitleLrcWithDiagnostic(title, artist);
+    if (!subRes.lrc) {
+      return { success: false, error: subRes.error || 'Standard LRC subtitle not available on Musixmatch' };
     }
 
-    return { success: true, lrc };
+    return { success: true, lrc: subRes.lrc };
   } catch (err: any) {
     return { success: false, error: err.message || 'Unknown Subtitle LRC error' };
   }

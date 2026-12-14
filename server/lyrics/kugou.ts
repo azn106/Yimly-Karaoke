@@ -200,30 +200,33 @@ export async function fetchKugouLyrics(
       log(`[Kugou] Searching for "${query}"...`);
       let validFoundInQuery = 0;
 
-      // Try mobilecdn search API (standard mobile endpoint, no signature required)
-      try {
-        const mobileUrl = `https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=${encodeURIComponent(query)}&page=1&pagesize=15`;
-        const searchRes = await fetch(mobileUrl, {
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-          },
-          signal: AbortSignal.timeout(8000),
-        });
+      // Try mobilecdn search API first, then HTTPS mobileservice fallback (mobilecdn can fail TLS SAN verification)
+      for (const host of ['https://mobilecdn.kugou.com', 'https://mobileservice.kugou.com']) {
+        if (validFoundInQuery > 0) break;
+        try {
+          const mobileUrl = `${host}/api/v3/search/song?format=json&keyword=${encodeURIComponent(query)}&page=1&pagesize=15`;
+          const searchRes = await fetch(mobileUrl, {
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            },
+            signal: AbortSignal.timeout(8000),
+          });
 
-        if (searchRes.ok) {
-          const searchData: any = await searchRes.json();
-          const mobileList = searchData?.data?.info || [];
-          totalRawResults += mobileList.length;
-          validFoundInQuery += scoreAndCollect(mobileList);
-        } else {
-          lastQueryError = `Kugou mobile search HTTP error: ${searchRes.status}`;
+          if (searchRes.ok) {
+            const searchData: any = await searchRes.json();
+            const mobileList = searchData?.data?.info || [];
+            totalRawResults += mobileList.length;
+            validFoundInQuery += scoreAndCollect(mobileList);
+          } else {
+            lastQueryError = `Kugou search HTTP error (${host}): ${searchRes.status}`;
+          }
+        } catch (err: any) {
+          lastQueryError = err?.message || `Kugou search failed (${host})`;
+          log(`[Kugou] Search on ${host} failed for "${query}": ${err.message}`);
         }
-      } catch (err: any) {
-        lastQueryError = err?.message || 'Kugou mobile search failed';
-        log(`[Kugou] Mobile search failed for "${query}": ${err.message}`);
       }
 
-      // Try complexsearch if mobilecdn failed or returned no valid matching candidates
+      // Try complexsearch if mobile search hosts failed or returned no valid matching candidates
       if (validFoundInQuery === 0) {
         const nowSec = Math.floor(Date.now() / 1000);
         const mid = crypto.createHash('md5').update(String(Date.now())).digest('hex');

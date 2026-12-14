@@ -466,6 +466,47 @@ export async function fetchQQMusicLyrics(
     let totalRawResults = 0;
     let lastQueryError: string | null = null;
 
+    const collectQQSongs = (songList: any[]): number => {
+      let validInBatch = 0;
+      for (const song of songList) {
+        const songId = song.id || song.songid;
+        const songMid = song.mid || song.songmid;
+        if (!songId || !songMid) continue;
+
+        const songTitle = song.title || song.name || song.songname || '';
+        const songSingers = Array.isArray(song.singer)
+          ? song.singer.map((s: any) => s.name).join(', ')
+          : '';
+        const durationSec = song.interval || 0;
+
+        const match = calculateMatchScore(
+          title,
+          artist,
+          songTitle,
+          songSingers,
+          options?.duration,
+          durationSec
+        );
+
+        if (match.durationPassed && match.isValid && match.score >= MIN_MATCH_SCORE) {
+          validInBatch++;
+          const existing = candidateMap.get(songMid);
+          if (!existing || match.score > existing.score) {
+            candidateMap.set(songMid, {
+              id: songId,
+              mid: songMid,
+              name: songTitle,
+              singers: songSingers,
+              durationSec,
+              score: match.score,
+              reason: match.reason,
+            });
+          }
+        }
+      }
+      return validInBatch;
+    };
+
     for (const q of queries) {
       const isTitleOnly = Boolean(artist.trim()) && q.toLowerCase() === titleOnlyLower;
       if (isTitleOnly && candidateMap.size > 0) {
@@ -493,6 +534,8 @@ export async function fetchQQMusicLyrics(
         },
       };
 
+      let validInQuery = 0;
+
       try {
         const searchRes = await fetch('https://u.y.qq.com/cgi-bin/musicu.fcg', {
           method: 'POST',
@@ -507,59 +550,47 @@ export async function fetchQQMusicLyrics(
 
         if (!searchRes.ok) {
           lastQueryError = `QQ Music search HTTP error: ${searchRes.status}`;
-          log(`[QQ Music] Search query "${q}" returned HTTP ${searchRes.status}; continuing.`);
-          continue;
-        }
-
-        const searchData: any = await searchRes.json();
-        const songList = searchData?.request?.data?.body?.item_song || [];
-        totalRawResults += songList.length;
-
-        if (songList.length === 0) {
-          continue;
-        }
-
-        for (const song of songList) {
-          if (!song.id || !song.mid) continue;
-
-          const songTitle = song.title || song.name || '';
-          const songSingers = Array.isArray(song.singer)
-            ? song.singer.map((s: any) => s.name).join(', ')
-            : '';
-          const durationSec = song.interval || 0;
-
-          const match = calculateMatchScore(
-            title,
-            artist,
-            songTitle,
-            songSingers,
-            options?.duration,
-            durationSec
-          );
-
-          if (match.durationPassed && match.isValid && match.score >= MIN_MATCH_SCORE) {
-            const existing = candidateMap.get(song.mid);
-            if (!existing || match.score > existing.score) {
-              candidateMap.set(song.mid, {
-                id: song.id,
-                mid: song.mid,
-                name: songTitle,
-                singers: songSingers,
-                durationSec,
-                score: match.score,
-                reason: match.reason,
-              });
-            }
+          log(`[QQ Music] Search query "${q}" returned HTTP ${searchRes.status}; trying client_search_cp fallback.`);
+        } else {
+          const searchData: any = await searchRes.json();
+          const songList = searchData?.request?.data?.body?.item_song || [];
+          totalRawResults += songList.length;
+          if (songList.length > 0) {
+            validInQuery += collectQQSongs(songList);
           }
-        }
-
-        const bestScore = Math.max(0, ...Array.from(candidateMap.values()).map(c => c.score));
-        if (bestScore >= 90) {
-          break;
         }
       } catch (qErr: any) {
         lastQueryError = qErr?.message || 'Unknown QQ Music search error';
-        log(`[QQ Music] Search query "${q}" failed: ${lastQueryError}; continuing.`);
+        log(`[QQ Music] Search query "${q}" failed: ${lastQueryError}; trying client_search_cp fallback.`);
+      }
+
+      // Fallback to c.y.qq.com client_search_cp when DoSearchForQQMusicLite fails or returns no valid candidates (e.g. oversea_switch/code 2001)
+      if (validInQuery === 0) {
+        try {
+          const cpUrl = `https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=1&n=8&w=${encodeURIComponent(q)}&format=json`;
+          const cpRes = await fetch(cpUrl, {
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+              'Referer': 'https://y.qq.com/',
+            },
+            signal: AbortSignal.timeout(8000),
+          });
+          if (cpRes.ok) {
+            const cpData: any = await cpRes.json();
+            const cpList = cpData?.data?.song?.list || [];
+            totalRawResults += cpList.length;
+            if (cpList.length > 0) {
+              validInQuery += collectQQSongs(cpList);
+            }
+          }
+        } catch (cpErr: any) {
+          log(`[QQ Music] client_search_cp fallback for "${q}" failed: ${cpErr?.message || cpErr}`);
+        }
+      }
+
+      const bestScore = Math.max(0, ...Array.from(candidateMap.values()).map(c => c.score));
+      if (bestScore >= 90) {
+        break;
       }
     }
 

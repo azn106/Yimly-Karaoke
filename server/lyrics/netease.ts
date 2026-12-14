@@ -210,6 +210,45 @@ export async function fetchNeteaseLyrics(
     let totalRawResults = 0;
     let lastQueryError: string | null = null;
 
+    const scoreNeteaseSongs = (songsList: any[], isEapiResource: boolean): number => {
+      let validCount = 0;
+      for (const item of songsList) {
+        const song = isEapiResource ? item?.baseInfo?.simpleSongData : item;
+        if (!song || !song.id) continue;
+
+        const songTitle = song.name || '';
+        const songArtists = Array.isArray(song.ar)
+          ? song.ar.map((a: any) => a.name).join(', ')
+          : '';
+        const durationSec = (song.dt || 0) / 1000;
+
+        const match = calculateMatchScore(
+          title,
+          artist,
+          songTitle,
+          songArtists,
+          options?.duration,
+          durationSec
+        );
+
+        if (match.durationPassed && match.isValid && match.score >= MIN_MATCH_SCORE) {
+          validCount++;
+          const existing = candidateMap.get(song.id);
+          if (!existing || match.score > existing.score) {
+            candidateMap.set(song.id, {
+              id: song.id,
+              name: songTitle,
+              artists: songArtists,
+              durationSec,
+              score: match.score,
+              reason: match.reason,
+            });
+          }
+        }
+      }
+      return validCount;
+    };
+
     for (const q of queries) {
       const isTitleOnly = Boolean(artist.trim()) && q.toLowerCase() === titleOnlyLower;
       if (isTitleOnly && candidateMap.size > 0) {
@@ -227,6 +266,9 @@ export async function fetchNeteaseLyrics(
         header,
       };
 
+      let queryGotRawResults = false;
+      let validInQuery = 0;
+
       try {
         const searchBody = eapiEncrypt('/api/search/song/list/page', searchParams);
         const searchRes = await fetch('https://interface.music.163.com/eapi/search/song/list/page', {
@@ -243,60 +285,55 @@ export async function fetchNeteaseLyrics(
 
         if (!searchRes.ok) {
           lastQueryError = `NetEase search HTTP error: ${searchRes.status}`;
-          log(`[NetEase] Search query "${q}" returned HTTP ${searchRes.status}; continuing.`);
-          continue;
-        }
-
-        const searchBuf = Buffer.from(await searchRes.arrayBuffer());
-        const searchData = eapiDecrypt(searchBuf);
-        const resList = searchData?.data?.resources || [];
-        totalRawResults += resList.length;
-
-        if (resList.length === 0) {
-          continue;
-        }
-
-        for (const res of resList) {
-          const song = res?.baseInfo?.simpleSongData;
-          if (!song || !song.id) continue;
-
-          const songTitle = song.name || '';
-          const songArtists = Array.isArray(song.ar)
-            ? song.ar.map((a: any) => a.name).join(', ')
-            : '';
-          const durationSec = (song.dt || 0) / 1000;
-
-          const match = calculateMatchScore(
-            title,
-            artist,
-            songTitle,
-            songArtists,
-            options?.duration,
-            durationSec
-          );
-
-          if (match.durationPassed && match.isValid && match.score >= MIN_MATCH_SCORE) {
-            const existing = candidateMap.get(song.id);
-            if (!existing || match.score > existing.score) {
-              candidateMap.set(song.id, {
-                id: song.id,
-                name: songTitle,
-                artists: songArtists,
-                durationSec,
-                score: match.score,
-                reason: match.reason,
-              });
-            }
+          log(`[NetEase] EAPI search query "${q}" returned HTTP ${searchRes.status}; trying cloudsearch fallback.`);
+        } else {
+          const searchBuf = Buffer.from(await searchRes.arrayBuffer());
+          const searchData = eapiDecrypt(searchBuf);
+          const resList = searchData?.data?.resources || [];
+          if (searchData?.code && searchData.code !== 200) {
+            lastQueryError = `NetEase EAPI search code ${searchData.code}`;
+            log(`[NetEase] EAPI search query "${q}" returned code ${searchData.code}; trying cloudsearch fallback.`);
+          } else if (resList.length > 0) {
+            queryGotRawResults = true;
+            totalRawResults += resList.length;
+            validInQuery += scoreNeteaseSongs(resList, true);
           }
-        }
-
-        const bestScore = Array.from(candidateMap.values()).reduce((max, c) => Math.max(max, c.score), 0);
-        if (bestScore >= 90) {
-          break;
         }
       } catch (err: any) {
         lastQueryError = err.message || 'Search query failed';
-        log(`[NetEase] Search query "${q}" failed: ${err.message}`);
+        log(`[NetEase] EAPI search query "${q}" failed: ${err.message}`);
+      }
+
+      // Fallback to web cloudsearch/pc endpoint when EAPI search fails, is rate-limited (e.g. code 405), or returns empty
+      if (!queryGotRawResults || validInQuery === 0) {
+        try {
+          const cloudUrl = `https://music.163.com/api/cloudsearch/pc?s=${encodeURIComponent(q)}&type=1&offset=0&limit=10`;
+          const cloudRes = await fetch(cloudUrl, {
+            method: 'POST',
+            headers: {
+              'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+              'Referer': 'https://music.163.com/',
+            },
+            signal: AbortSignal.timeout(6000),
+          });
+
+          if (cloudRes.ok) {
+            const cloudData: any = await cloudRes.json();
+            const cloudSongs = cloudData?.result?.songs || [];
+            if (cloudSongs.length > 0) {
+              totalRawResults += cloudSongs.length;
+              validInQuery += scoreNeteaseSongs(cloudSongs, false);
+            }
+          }
+        } catch (cloudErr: any) {
+          log(`[NetEase] Cloudsearch fallback for "${q}" failed: ${cloudErr?.message || cloudErr}`);
+        }
+      }
+
+      const bestScore = Array.from(candidateMap.values()).reduce((max, c) => Math.max(max, c.score), 0);
+      if (bestScore >= 90) {
+        break;
       }
     }
 
