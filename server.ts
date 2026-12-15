@@ -99,6 +99,12 @@ setupDatabase().then(async () => {
   } catch (wErr) {
     console.error('Failed to initialize library watcher on startup:', wErr);
   }
+  try {
+    const { initCookieRenewalScheduler } = await import('./server/lib/cookie-refresh.js');
+    initCookieRenewalScheduler();
+  } catch (cookieErr) {
+    console.error('Failed to initialize cookie renewal scheduler on startup:', cookieErr);
+  }
   isStarting = false;
 }).catch((err) => {
   console.error('🚨 CRITICAL DATABASE INITIALIZATION FAILED:', err);

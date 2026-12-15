@@ -108,10 +108,19 @@ export default function Settings() {
     updatedAt: string | null;
     path: string;
     error: string | null;
+    renewal?: {
+      lastAttempt: string | null;
+      lastSuccess: string | null;
+      nextScheduled: string | null;
+      isRefreshing: boolean;
+      error: string | null;
+      renewalCount: number;
+    };
   } | null>(null);
   const [loadingYtCookies, setLoadingYtCookies] = useState(false);
   const [uploadingYtCookies, setUploadingYtCookies] = useState(false);
   const [deletingYtCookies, setDeletingYtCookies] = useState(false);
+  const [renewingYtCookies, setRenewingYtCookies] = useState(false);
   const [confirmRemoveYtCookies, setConfirmRemoveYtCookies] = useState(false);
   const [ytCookiesNotice, setYtCookiesNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const ytCookiesInputRef = useRef<HTMLInputElement | null>(null);
@@ -225,7 +234,7 @@ export default function Settings() {
   const fetchYtCookiesStatus = async () => {
     setLoadingYtCookies(true);
     try {
-      const res = await fetch('/api/downloader/cookies');
+      const res = await fetch('/api/downloader/cookies/status');
       if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
         setYtCookiesStatus(await res.json());
       }
@@ -233,6 +242,38 @@ export default function Settings() {
       console.error('Failed to fetch YouTube cookies status:', e);
     } finally {
       setLoadingYtCookies(false);
+    }
+  };
+
+  const handleRenewYtCookies = async () => {
+    setRenewingYtCookies(true);
+    setYtCookiesNotice(null);
+    try {
+      const res = await fetch('/api/downloader/cookies/renew', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (data?.status) {
+        setYtCookiesStatus({ ...data.status, renewal: data.renewal });
+      } else {
+        await fetchYtCookiesStatus();
+      }
+      if (!res.ok) {
+        setYtCookiesNotice({
+          type: 'error',
+          text: data?.error || 'Failed to renew YouTube cookies.',
+        });
+      } else {
+        setYtCookiesNotice({
+          type: 'success',
+          text: data?.message || 'YouTube cookies renewed successfully.',
+        });
+      }
+    } catch {
+      setYtCookiesNotice({
+        type: 'error',
+        text: 'Network error while renewing YouTube cookies.',
+      });
+    } finally {
+      setRenewingYtCookies(false);
     }
   };
 
@@ -1374,6 +1415,27 @@ export default function Settings() {
             </div>
           </div>
 
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3.5 bg-[#08090E] border border-white/5 rounded-xl text-xs">
+            <div>
+              <span className="text-[10px] uppercase tracking-wider text-zinc-500 block font-bold">Last Renewal</span>
+              <span className="font-mono text-zinc-300">
+                {ytCookiesStatus?.renewal?.lastSuccess ? new Date(ytCookiesStatus.renewal.lastSuccess).toLocaleString() : 'Never'}
+              </span>
+            </div>
+            <div>
+              <span className="text-[10px] uppercase tracking-wider text-zinc-500 block font-bold">Next Scheduled</span>
+              <span className="font-mono text-zinc-300">
+                {ytCookiesStatus?.renewal?.nextScheduled ? new Date(ytCookiesStatus.renewal.nextScheduled).toLocaleString() : '—'}
+              </span>
+            </div>
+            <div>
+              <span className="text-[10px] uppercase tracking-wider text-zinc-500 block font-bold">Automatic Renewals</span>
+              <span className="font-mono text-zinc-300">
+                {ytCookiesStatus?.renewal?.renewalCount ?? 0} successful
+              </span>
+            </div>
+          </div>
+
           {ytCookiesStatus?.error && (
             <div className="flex items-center gap-2 p-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-xs text-amber-300">
               <AlertCircle className="w-4 h-4 shrink-0" />
@@ -1439,6 +1501,17 @@ export default function Settings() {
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingYtCookies ? 'animate-spin' : ''}`} />
               <span>Refresh Status</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={renewingYtCookies || !ytCookiesStatus?.exists}
+              data-testid="yt-cookies-renew-btn"
+              onClick={() => void handleRenewYtCookies()}
+              className="px-3.5 py-2 bg-white/10 hover:bg-white/20 disabled:opacity-50 text-white font-bold text-xs rounded-xl flex items-center gap-1.5 transition-all cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${renewingYtCookies ? 'animate-spin' : ''}`} />
+              <span>{renewingYtCookies ? 'Renewing...' : 'Renew Cookies'}</span>
             </button>
 
             {ytCookiesStatus?.exists && !confirmRemoveYtCookies && (

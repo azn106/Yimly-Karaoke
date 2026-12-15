@@ -14,6 +14,7 @@ import { matchSpotifyTrackToYouTube } from './youtube-matcher.js';
 import { isPreviewMode, simulateDownload } from './preview-mode.js';
 import { validateAndCanonicalizeYouTubeUrl, isValidArtworkUrl } from './url-validator.js';
 import { ensureYtDlpCookiesDir, getYtDlpCookieArgs } from './ytdlp-cookies.js';
+import { renewYtDlpCookies } from './cookie-refresh.js';
 
 const execFilePromise = promisify(execFile);
 const execPromise = promisify(exec);
@@ -390,6 +391,8 @@ export class DownloadQueueManager {
     const possibleExtensions = ['mp3', 'm4a', 'flac', 'wav', 'opus', 'webm', 'ogg'];
     let lastError: any = null;
 
+    let renewedCookies = false;
+
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       try {
         if (!fs.existsSync(outputDir)) {
@@ -435,6 +438,25 @@ export class DownloadQueueManager {
         }
       } catch (err: any) {
         lastError = err;
+        const errText = `${err?.message || ''} ${err?.stderr || ''}`;
+        const isBotOrAuthError = /sign in to confirm|confirm you're not a bot|confirm you are not a bot|429|bot|captcha/i.test(errText);
+
+        if (isBotOrAuthError && !renewedCookies) {
+          renewedCookies = true;
+          console.warn('[Downloader Queue] Bot challenge or auth error detected during download. Triggering automatic cookie renewal...');
+          try {
+            const renewalRes = await renewYtDlpCookies();
+            if (renewalRes.success) {
+              console.log('[Downloader Queue] Automatic cookie renewal successful. Retrying download immediately...');
+              // Retry attempt immediately with renewed cookies
+              attempt--;
+              continue;
+            }
+          } catch (renewErr) {
+            console.warn('[Downloader Queue] Automatic cookie renewal execution notice:', renewErr);
+          }
+        }
+
         console.warn(`[Downloader Queue] Download attempt ${attempt + 1}/${maxAttempts} failed:`, err?.message || err);
         if (attempt < maxAttempts - 1) {
           await new Promise(r => setTimeout(r, 1200 * (attempt + 1)));

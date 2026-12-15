@@ -26,6 +26,10 @@ import {
   saveYtDlpCookies,
   deleteYtDlpCookies,
 } from '../lib/ytdlp-cookies.js';
+import {
+  renewYtDlpCookies,
+  getCookieRenewalStatus,
+} from '../lib/cookie-refresh.js';
 
 const execFilePromise = promisify(execFile);
 
@@ -157,6 +161,37 @@ router.get('/cookies', requireAdmin, (_req, res) => {
     res.json(status);
   } catch {
     res.status(500).json({ error: 'Failed to check YouTube cookies status' });
+  }
+});
+
+router.get('/cookies/status', requireAdmin, (_req, res) => {
+  try {
+    const status = getYtDlpCookiesStatus();
+    const renewal = getCookieRenewalStatus();
+    res.json({ ...status, renewal });
+  } catch {
+    res.status(500).json({ error: 'Failed to check YouTube cookies status' });
+  }
+});
+
+router.post('/cookies/renew', requireAdmin, async (_req, res) => {
+  try {
+    const result = await renewYtDlpCookies();
+    const renewal = getCookieRenewalStatus();
+    if (!result.success) {
+      return res.status(400).json({
+        error: result.error || 'Failed to renew YouTube cookies.',
+        status: result.status,
+        renewal,
+      });
+    }
+    return res.json({
+      message: 'YouTube cookies renewed successfully.',
+      status: result.status,
+      renewal,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to renew YouTube cookies' });
   }
 });
 
