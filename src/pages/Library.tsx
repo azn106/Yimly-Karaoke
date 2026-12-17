@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useOutletContext, useSearchParams } from 'react-router-dom';
-import { Search, Play, Pause, Music, Disc, Mic, RefreshCw, Calendar, FileText, ChevronRight, ChevronLeft, ArrowLeft, AlertCircle, ListMusic, Trash2, Plus, Check, Loader2, X } from 'lucide-react';
+import { Search, Play, Pause, Music, Disc, Mic, RefreshCw, Calendar, FileText, ChevronRight, ChevronLeft, ArrowLeft, AlertCircle, ListMusic, Trash2, Plus, Check, Loader2, X, Download } from 'lucide-react';
 import { Playlist, PlaylistSongItem } from '../types';
 import CreatePlaylistModal from '../components/playlist/CreatePlaylistModal';
 import EditPlaylistModal from '../components/playlist/EditPlaylistModal';
@@ -69,6 +69,14 @@ export default function Library() {
   const SONGS_PAGE_SIZE = 50;
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [searchResults, setSearchResults] = useState<any[]>([]);
+  const [songsSourceTab, setSongsSourceTab] = useState<'library' | 'external'>('library');
+  const [externalSearch, setExternalSearch] = useState('');
+  const [externalTracks, setExternalTracks] = useState<any[]>([]);
+  const [externalSearchLoading, setExternalSearchLoading] = useState(false);
+  const [externalDownloadKey, setExternalDownloadKey] = useState<string | null>(null);
+  const [externalDownloadMessage, setExternalDownloadMessage] = useState('');
+  const [externalError, setExternalError] = useState<string | null>(null);
+  const [externalDownloadSettings, setExternalDownloadSettings] = useState<any>({});
 
   // Detailed view states
   const [selectedArtist, setSelectedArtist] = useState<any | null>(null);
@@ -511,6 +519,92 @@ export default function Library() {
   useEffect(() => {
     loadAllData();
   }, [tab, songsSort]);
+
+  useEffect(() => {
+    if (tab !== 'songs') return;
+    fetch('/api/downloader/settings')
+      .then(async response => response.ok ? response.json() : null)
+      .then(settings => { if (settings) setExternalDownloadSettings(settings); })
+      .catch(() => {});
+  }, [tab]);
+
+  const normalizeExternalText = (value: unknown) => String(value || '').trim().toLocaleLowerCase().replace(/\s+/g, ' ');
+
+  const handleExternalSearch = async (event?: React.FormEvent) => {
+    event?.preventDefault();
+    if (!externalSearch.trim() || externalSearchLoading || externalDownloadKey) return;
+    setExternalSearchLoading(true);
+    setExternalError(null);
+    setExternalTracks([]);
+    try {
+      const response = await fetch('/api/downloader/resolve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ urlOrQuery: externalSearch.trim(), offset: 0 }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || 'External search failed');
+      setExternalTracks(Array.isArray(data.tracks) ? data.tracks : []);
+      if (!Array.isArray(data.tracks) || data.tracks.length === 0) setExternalError('No external results found. Try another song or artist.');
+    } catch (err: any) {
+      setExternalError(err.message || 'External search failed');
+    } finally {
+      setExternalSearchLoading(false);
+    }
+  };
+
+  const handleExternalDownload = async (track: any) => {
+    const key = `${normalizeExternalText(track.title)}|${normalizeExternalText(track.artist)}`;
+    if (externalDownloadKey) return;
+    setExternalDownloadKey(key);
+    setExternalError(null);
+    setExternalDownloadMessage(`Starting download for “${track.title}”…`);
+    try {
+      const startResponse = await fetch('/api/downloader/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          libraryId: externalDownloadSettings.libraryId,
+          format: externalDownloadSettings.format || 'mp3',
+          quality: externalDownloadSettings.quality || '320k',
+          downloadLyrics: externalDownloadSettings.downloadLyrics !== false,
+          lyricsProviders: externalDownloadSettings.lyricsProviders,
+          sourceType: 'search',
+          tracks: [track],
+        }),
+      });
+      const startData = await startResponse.json().catch(() => ({}));
+      if (!startResponse.ok || !startData.jobId) throw new Error(startData.error || 'Could not start the download');
+
+      const deadline = Date.now() + 15 * 60 * 1000;
+      let completedJob: any = null;
+      while (Date.now() < deadline) {
+        await new Promise(resolve => window.setTimeout(resolve, 1500));
+        const jobResponse = await fetch(`/api/downloader/jobs/${startData.jobId}`);
+        const job = await jobResponse.json().catch(() => ({}));
+        if (!jobResponse.ok) throw new Error(job.error || 'Could not check download status');
+        const currentTrack = Array.isArray(job.tracks) ? job.tracks[0] : null;
+        setExternalDownloadMessage(currentTrack?.status === 'downloading'
+          ? `Downloading “${track.title}” · ${currentTrack.progress || 0}%`
+          : currentTrack?.status === 'tagging' ? `Tagging “${track.title}”…` : `Preparing “${track.title}”…`);
+        if (['completed', 'failed', 'cancelled'].includes(job.status)) { completedJob = job; break; }
+      }
+      if (!completedJob) throw new Error('Download is taking longer than expected. Check Downloads for its status.');
+      const finishedTrack = Array.isArray(completedJob.tracks) ? completedJob.tracks[0] : null;
+      if (completedJob.status !== 'completed' || finishedTrack?.status !== 'completed') {
+        throw new Error(finishedTrack?.error || 'Download failed. Your library has not been changed.');
+      }
+      setExternalDownloadMessage('Download complete. Refreshing your library…');
+      await loadAllData();
+      setSongsSourceTab('library');
+      setExternalDownloadMessage(`“${track.title}” was downloaded to your library.`);
+    } catch (err: any) {
+      setExternalError(err.message || 'Download failed');
+      setExternalDownloadMessage('');
+    } finally {
+      setExternalDownloadKey(null);
+    }
+  };
 
   const loadAllData = async () => {
     setLoading(true);
@@ -2117,9 +2211,70 @@ export default function Library() {
             </nav>
           )}
 
-          {/* Songs List — clean, borderless styling matching the Jukebox rows */}
+          {/* Songs catalogue with Library / External sources. */}
           {tab === 'songs' && (
-            <div className="min-w-0">
+            <div className="min-w-0 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="inline-flex rounded-xl border border-white/10 bg-[#141622] p-1" role="tablist" aria-label="Song source">
+                  <button type="button" role="tab" aria-selected={songsSourceTab === 'library'} onClick={() => { setSongsSourceTab('library'); setExternalError(null); }} className={`rounded-lg px-4 py-2 text-sm font-semibold transition-colors ${songsSourceTab === 'library' ? 'bg-[#F472B6] text-white shadow-lg shadow-[#F472B6]/20' : 'text-zinc-400 hover:text-white'}`}>
+                    <Music className="mr-2 inline h-4 w-4" /> Library
+                  </button>
+                  <button type="button" role="tab" aria-selected={songsSourceTab === 'external'} onClick={() => { setSongsSourceTab('external'); setExternalDownloadMessage(''); }} className={`rounded-lg px-4 py-2 text-sm font-semibold transition-colors ${songsSourceTab === 'external' ? 'bg-[#F472B6] text-white shadow-lg shadow-[#F472B6]/20' : 'text-zinc-400 hover:text-white'}`}>
+                    <Download className="mr-2 inline h-4 w-4" /> External
+                  </button>
+                </div>
+                {songsSourceTab === 'library' && (
+                  <label className="flex items-center gap-2 text-xs text-zinc-400">
+                    <span>Sort by</span>
+                    <select value={songsSort} onChange={e => {
+                      const nextSort = e.target.value as typeof songsSort;
+                      window.localStorage.setItem('yimly-songs-sort', nextSort);
+                      setSongsSort(nextSort);
+                      document.querySelector('main')?.scrollTo({ top: 0, behavior: 'auto' });
+                    }} className="rounded-xl border border-white/10 bg-[#141622] px-3 py-2 text-sm text-white outline-none transition focus:border-[#F472B6]" aria-label="Sort songs">
+                      <option value="artist">Artist A–Z</option><option value="title">Title A–Z</option><option value="album">Album</option><option value="recent">Recently added</option><option value="oldest">Oldest added</option><option value="duration">Duration</option><option value="track">Track number</option>
+                    </select>
+                  </label>
+                )}
+              </div>
+              {songsSourceTab === 'external' ? (
+                <section className="space-y-4">
+                  <div>
+                    <h2 className="text-lg font-bold text-white">Find music to add</h2>
+                    <p className="mt-1 text-sm text-zinc-400">Search by song or artist, or paste a supported Spotify or YouTube link. Music is downloaded into your library before it appears in Library.</p>
+                  </div>
+                  <form onSubmit={handleExternalSearch} className="flex flex-col gap-3 sm:flex-row">
+                    <div className="relative min-w-0 flex-1">
+                      <Search className="absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+                      <input value={externalSearch} onChange={e => setExternalSearch(e.target.value)} placeholder="Search songs or paste a Spotify / YouTube URL…" className="w-full rounded-2xl border border-white/10 bg-[#141622] py-3 pl-11 pr-4 text-sm text-white outline-none transition placeholder:text-zinc-500 focus:border-[#F472B6] focus:ring-1 focus:ring-[#F472B6]" />
+                    </div>
+                    <button type="submit" disabled={!externalSearch.trim() || externalSearchLoading || !!externalDownloadKey} className="inline-flex items-center justify-center gap-2 rounded-2xl bg-[#F472B6] px-6 py-3 text-sm font-bold text-white shadow-lg shadow-[#F472B6]/20 transition hover:bg-[#DB2777] disabled:cursor-not-allowed disabled:opacity-50">
+                      {externalSearchLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
+                      {externalSearchLoading ? 'Searching…' : 'Search'}
+                    </button>
+                  </form>
+                  {externalDownloadMessage && <div aria-live="polite" className="rounded-xl border border-[#F472B6]/20 bg-[#F472B6]/10 px-4 py-3 text-sm text-[#F9A8D4]">{externalDownloadMessage}</div>}
+                  {externalError && <div role="alert" className="flex items-center gap-2 rounded-xl border border-red-500/20 bg-red-950/30 px-4 py-3 text-sm text-red-300"><AlertCircle className="h-4 w-4 shrink-0" />{externalError}</div>}
+                  {externalTracks.length > 0 && (
+                    <div className="divide-y divide-white/[0.06] overflow-hidden rounded-2xl border border-white/[0.06] bg-[#141622]">
+                      {externalTracks.map((track, index) => {
+                        const key = `${normalizeExternalText(track.title)}|${normalizeExternalText(track.artist)}`;
+                        const downloading = externalDownloadKey === key;
+                        return <div key={`${key}-${index}`} className="flex items-center gap-3 p-3 sm:p-4">
+                          <div className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-white/5">
+                            {track.artworkUrl ? <img src={track.artworkUrl} alt="" className="h-full w-full object-cover" /> : <Music className="h-5 w-5 text-[#F472B6]" />}
+                          </div>
+                          <div className="min-w-0 flex-1"><p className="truncate text-sm font-semibold text-white">{track.title}</p><p className="truncate text-xs text-zinc-400">{track.artist || 'Unknown Artist'}{track.album ? ` · ${track.album}` : ''}</p></div>
+                          <button type="button" onClick={() => handleExternalDownload(track)} disabled={!!externalDownloadKey} className="inline-flex shrink-0 items-center gap-2 rounded-xl border border-[#F472B6]/30 bg-[#F472B6]/10 px-3 py-2 text-xs font-semibold text-[#F9A8D4] transition hover:bg-[#F472B6]/20 disabled:cursor-not-allowed disabled:opacity-50">
+                            {downloading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}{downloading ? 'Downloading' : 'Add'}
+                          </button>
+                        </div>;
+                      })}
+                    </div>
+                  )}
+                </section>
+              ) : (
+                <>
               <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h2 className="text-sm font-semibold text-white">All Songs</h2>
@@ -2178,6 +2333,8 @@ export default function Library() {
               )}
               {!hasMoreSongs && songs.length > 0 && (
                 <div className="py-5 text-center text-xs text-zinc-600">All songs loaded</div>
+              )}
+                </>
               )}
             </div>
           )}
