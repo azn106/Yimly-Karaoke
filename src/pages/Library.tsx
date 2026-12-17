@@ -2256,17 +2256,28 @@ export default function Library() {
                   {externalDownloadMessage && <div aria-live="polite" className="rounded-xl border border-[#F472B6]/20 bg-[#F472B6]/10 px-4 py-3 text-sm text-[#F9A8D4]">{externalDownloadMessage}</div>}
                   {externalError && <div role="alert" className="flex items-center gap-2 rounded-xl border border-red-500/20 bg-red-950/30 px-4 py-3 text-sm text-red-300"><AlertCircle className="h-4 w-4 shrink-0" />{externalError}</div>}
                   {externalTracks.length > 0 && (
-                    <div className="divide-y divide-white/[0.06] overflow-hidden rounded-2xl border border-white/[0.06] bg-[#141622]">
+                    <div className="overflow-hidden rounded-2xl border border-white/5 bg-[#141622] divide-y divide-white/5">
                       {externalTracks.map((track, index) => {
                         const key = `${normalizeExternalText(track.title)}|${normalizeExternalText(track.artist)}`;
                         const downloading = externalDownloadKey === key;
-                        return <div key={`${key}-${index}`} className="flex items-center gap-3 p-3 sm:p-4">
-                          <div className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-white/5">
-                            {track.artworkUrl ? <img src={track.artworkUrl} alt="" className="h-full w-full object-cover" /> : <Music className="h-5 w-5 text-[#F472B6]" />}
+                        const duration = Number(track.duration || 0);
+                        const durationLabel = duration > 0 ? `${Math.floor(duration / 60)}:${String(Math.floor(duration % 60)).padStart(2, '0')}` : '';
+                        return <div key={`${key}-${index}`} className="group flex items-center justify-between gap-2.5 border border-transparent bg-[#0D0E17] p-2.5 transition-colors hover:bg-[#1A1C2C] sm:p-3">
+                          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                            <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-white/5 bg-[#181926]">
+                              {track.artworkUrl ? <img src={track.artworkUrl} alt="" className="h-full w-full object-cover" /> : <Music className="h-4 w-4 text-zinc-400 group-hover:text-[#F472B6]" />}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-sm font-medium text-white">{track.title}</p>
+                              <div className="flex min-w-0 items-center gap-1.5 truncate text-xs text-zinc-400">
+                                <span className="truncate">{track.artist || 'Unknown Artist'}</span>
+                                {track.album && <span className="hidden truncate xl:inline">• {track.album}</span>}
+                                {durationLabel && <span className="shrink-0">• {durationLabel}</span>}
+                              </div>
+                            </div>
                           </div>
-                          <div className="min-w-0 flex-1"><p className="truncate text-sm font-semibold text-white">{track.title}</p><p className="truncate text-xs text-zinc-400">{track.artist || 'Unknown Artist'}{track.album ? ` · ${track.album}` : ''}</p></div>
-                          <button type="button" onClick={() => handleExternalDownload(track)} disabled={!!externalDownloadKey} className="inline-flex shrink-0 items-center gap-2 rounded-xl border border-[#F472B6]/30 bg-[#F472B6]/10 px-3 py-2 text-xs font-semibold text-[#F9A8D4] transition hover:bg-[#F472B6]/20 disabled:cursor-not-allowed disabled:opacity-50">
-                            {downloading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}{downloading ? 'Downloading' : 'Add'}
+                          <button type="button" onClick={() => handleExternalDownload(track)} disabled={!!externalDownloadKey} title="Download into Library" className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${downloading ? 'border-[#F472B6]/30 bg-[#F472B6]/15 text-[#F9A8D4]' : 'border-[#F472B6]/30 bg-[#F472B6]/15 text-[#F472B6] hover:bg-[#F472B6] hover:text-white'}`}>
+                            {downloading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}{downloading ? 'Downloading' : 'DL & Add'}
                           </button>
                         </div>;
                       })}
@@ -2275,23 +2286,24 @@ export default function Library() {
                 </section>
               ) : (
                 <>
-              <div className="divide-y divide-white/[0.04]">
+              <div className="overflow-hidden rounded-2xl border border-white/5 bg-[#141622] divide-y divide-white/5">
                 {songs.map((song, idx) => {
                   const isCurrent = jukeboxCurrentSong?.id === song.id;
                   const isThisPlaying = isCurrent && jukeboxIsPlaying;
 
                   return (
-                    <JukeboxSongCard
-                      key={song.id}
-                      song={song}
-                          {...getSongCardActions(song)}
-                      isCurrent={isCurrent}
-                      isPlaying={isThisPlaying}
-                      onPlay={() => handlePlayInJukebox(song, songs, idx)}
-                      onOpenLyrics={(format) => setEditorState({ isOpen: true, songId: song.id, title: song.title, format })}
-                      artistContent={renderArtistLinks(song)}
-                    >
-                      </JukeboxSongCard>
+                    <div key={song.id} className={`group flex items-center gap-2.5 bg-[#0D0E17] px-2.5 py-1.5 transition-colors hover:bg-[#1A1C2C] sm:px-3 ${isCurrent ? 'bg-[#F472B6]/[0.06]' : ''}`}>
+                      <JukeboxSongCard
+                        song={song}
+                        {...getSongCardActions(song)}
+                        isCurrent={isCurrent}
+                        isPlaying={isThisPlaying}
+                        onPlay={() => handlePlayInJukebox(song, songs, idx)}
+                        onOpenLyrics={(format) => setEditorState({ isOpen: true, songId: song.id, title: song.title, format })}
+                        artistContent={renderArtistLinks(song)}
+                        className="min-w-0 flex-1"
+                      />
+                    </div>
                   );
               })}
                 {songs.length === 0 && (
