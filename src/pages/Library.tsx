@@ -69,7 +69,6 @@ export default function Library() {
   const SONGS_PAGE_SIZE = 50;
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [searchResults, setSearchResults] = useState<any[]>([]);
-  const [songsSourceTab, setSongsSourceTab] = useState<'library' | 'external'>('library');
   const [externalSearch, setExternalSearch] = useState('');
   const [externalTracks, setExternalTracks] = useState<any[]>([]);
   const [librarySearchResults, setLibrarySearchResults] = useState<any[]>([]);
@@ -552,7 +551,7 @@ export default function Library() {
     }
   };
 
-  const handleExternalDownload = async (track: any) => {
+  const handleExternalQueue = async (track: any) => {
     const key = `${normalizeExternalText(track.title)}|${normalizeExternalText(track.artist)}`;
     if (externalDownloadKey || queuedExternalTrackKeys.has(key)) return;
     setExternalDownloadKey(key);
