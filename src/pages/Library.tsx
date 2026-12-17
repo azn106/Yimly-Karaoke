@@ -530,7 +530,7 @@ export default function Library() {
 
   const normalizeExternalText = (value: unknown) => String(value || '').trim().toLocaleLowerCase().replace(/\s+/g, ' ');
 
-  const handleExternalSearch = async (event?: React.FormEvent) => {
+  const handleExternalSearch = async (event?: { preventDefault: () => void }) => {
     event?.preventDefault();
     if (!externalSearch.trim() || externalSearchLoading || externalDownloadKey) return;
     setExternalSearchLoading(true);
@@ -2275,34 +2275,6 @@ export default function Library() {
                 </section>
               ) : (
                 <>
-              <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-sm font-semibold text-white">All Songs</h2>
-                  <p className="mt-0.5 text-xs text-zinc-500">Sorted across the full catalogue before loading each page.</p>
-                </div>
-                <label className="flex items-center gap-2 text-xs text-zinc-400">
-                  <span>Sort by</span>
-                  <select
-                    value={songsSort}
-                    onChange={e => {
-                      const nextSort = e.target.value as typeof songsSort;
-                      window.localStorage.setItem('yimly-songs-sort', nextSort);
-                      setSongsSort(nextSort);
-                      document.querySelector('main')?.scrollTo({ top: 0, behavior: 'auto' });
-                    }}
-                    className="rounded-xl border border-white/10 bg-[#141622] px-3 py-2 text-sm text-white outline-none transition focus:border-[#F472B6]"
-                    aria-label="Sort songs"
-                  >
-                    <option value="artist">Artist A–Z</option>
-                    <option value="title">Title A–Z</option>
-                    <option value="album">Album</option>
-                    <option value="recent">Recently added</option>
-                    <option value="oldest">Oldest added</option>
-                    <option value="duration">Duration</option>
-                    <option value="track">Track number</option>
-                  </select>
-                </label>
-              </div>
               <div className="divide-y divide-white/[0.04]">
                 {songs.map((song, idx) => {
                   const isCurrent = jukeboxCurrentSong?.id === song.id;
