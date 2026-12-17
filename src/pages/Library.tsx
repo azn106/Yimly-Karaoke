@@ -2272,7 +2272,7 @@ export default function Library() {
                           </div>
                         </div>
                       </div>
-                      <button type="button" onClick={() => handleExternalDownload(track)} disabled={!!externalDownloadKey || isQueued} title="Download & Queue" className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${isQueued ? 'border-[#F472B6]/30 bg-[#F472B6] text-white' : 'border-[#F472B6]/30 bg-[#F472B6]/15 text-[#F472B6] hover:bg-[#F472B6] hover:text-white'}`}>
+                      <button type="button" onClick={() => handleExternalQueue(track)} disabled={!!externalDownloadKey || isQueued} title="Download & Queue" className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${isQueued ? 'border-[#F472B6]/30 bg-[#F472B6] text-white' : 'border-[#F472B6]/30 bg-[#F472B6]/15 text-[#F472B6] hover:bg-[#F472B6] hover:text-white'}`}>
                         {isQueued ? <><Check className="h-3.5 w-3.5" /> Queued</> : isAdding ? <><Loader2 className="h-3.5 w-3.5 animate-spin" /> Queuing…</> : <><Plus className="h-3.5 w-3.5" /> DL & Queue</>}
                       </button>
                     </div>
