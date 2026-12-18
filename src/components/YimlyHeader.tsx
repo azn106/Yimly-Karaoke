@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import type { FormEvent } from 'react';
 import { Search, Download, ChevronRight, X, Loader2, Music2 } from 'lucide-react';
 import { useLocation, useNavigate } from 'react-router-dom';
 
@@ -49,7 +50,7 @@ export default function YimlyHeader() {
   const activeJobs = useMemo(() => jobs.filter(job => job.status === 'queued' || job.status === 'downloading'), [jobs]);
   const title = labels[location.pathname] || (location.pathname.startsWith('/rooms/') ? 'Karaoke Session' : 'Yimly');
 
-  const submitSearch = (event: React.FormEvent) => {
+  const submitSearch = (event: FormEvent) => {
     event.preventDefault();
     const value = query.trim();
     if (!value) return;
