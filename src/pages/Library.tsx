@@ -34,7 +34,11 @@ export default function Library() {
     }
   };
 
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(() => searchParams.get('q') || '');
+
+  useEffect(() => {
+    setSearch(searchParams.get('q') || '');
+  }, [searchParams]);
   const [stats, setStats] = useState({ artists: 0, albums: 0, songs: 0, playlists: 0 });
   
   const [artists, setArtists] = useState<any[]>([]);

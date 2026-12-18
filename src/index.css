@@ -384,3 +384,21 @@ html, body {
   }
 }
 
+
+
+/* Downtify-inspired Yimly shell: compact sidebar, global catalogue search and queue header. */
+@media (min-width: 900px) and (min-height: 500px),
+       (orientation: landscape) and (min-width: 800px) and (min-height: 480px) {
+  .yk-desktop-layout[data-sidebar-collapsed="true"] { grid-template-columns: 76px minmax(0, 1fr); }
+  .yk-desktop-layout[data-sidebar-collapsed="true"].yk-has-right-panel { grid-template-columns: 76px minmax(0, 1fr) 346px; }
+  .yk-desktop-layout[data-sidebar-collapsed="true"] .yk-desktop-sidebar > div:first-child { padding-left: 1rem; padding-right: 1rem; justify-content: center; }
+  .yk-desktop-layout[data-sidebar-collapsed="true"] .yk-desktop-sidebar > div:first-child > div > div:last-child { display: none; }
+  .yk-desktop-layout[data-sidebar-collapsed="true"] .yk-desktop-sidebar nav span,
+  .yk-desktop-layout[data-sidebar-collapsed="true"] .yk-desktop-sidebar nav > div:first-child,
+  .yk-desktop-layout[data-sidebar-collapsed="true"] .yk-desktop-sidebar > div:last-child span { display: none; }
+  .yk-desktop-layout[data-sidebar-collapsed="true"] .yk-desktop-sidebar nav a { justify-content: center; padding-left: .75rem; padding-right: .75rem; }
+  .yk-desktop-layout[data-sidebar-collapsed="true"] .yk-desktop-sidebar nav a > div { justify-content: center; }
+  .yk-desktop-layout[data-sidebar-collapsed="true"] .yk-desktop-sidebar nav button { display: none; }
+  .yk-desktop-layout[data-sidebar-collapsed="true"] .yk-desktop-sidebar > div:last-child > div { justify-content: center; padding-left: .25rem; padding-right: .25rem; }
+  .yk-desktop-layout[data-sidebar-collapsed="true"] .yk-desktop-sidebar > div:last-child button { display: none; }
+}

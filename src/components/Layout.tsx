@@ -1,9 +1,10 @@
 import { useEffect, useState, ReactNode } from 'react';
 import { Outlet, useNavigate, NavLink, useLocation } from 'react-router-dom';
-import { Home, Music, Mic, Settings, Users, LogOut, Disc, Menu, X, Radio, Download, ChevronUp, ChevronDown, ListMusic } from 'lucide-react';
+import { Home, Music, Mic, Settings, Users, LogOut, Disc, Menu, X, Radio, Download, ChevronUp, ChevronDown, ListMusic, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { clearAuthToken } from '../lib/auth';
 import NowPlayingOverlay from './NowPlayingOverlay';
 import NowPlayingPanel from './NowPlayingPanel';
+import YimlyHeader from './YimlyHeader';
 import { usePlayback } from '../context/PlaybackContext';
 import { detectDeviceType, type DeviceType } from '../lib/deviceDetection';
 
@@ -13,6 +14,12 @@ export default function Layout() {
   const [user, setUser] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+    try { return localStorage.getItem('yimly-sidebar-collapsed') === 'true'; } catch { return false; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem('yimly-sidebar-collapsed', String(sidebarCollapsed)); } catch { /* Keep the layout usable when storage is unavailable. */ }
+  }, [sidebarCollapsed]);
   const [expandedSection, setExpandedSection] = useState<'jukebox' | 'settings' | null>(null);
   const [deviceType, setDeviceType] = useState<DeviceType>(() => detectDeviceType());
   const navigate = useNavigate();
@@ -188,7 +195,7 @@ export default function Layout() {
   }
 
   return (
-    <div data-device-type={deviceType} className={`w-full h-screen bg-[#0A0B10] text-zinc-100 overflow-hidden font-sans yk-desktop-layout ${
+    <div data-device-type={deviceType} data-sidebar-collapsed={sidebarCollapsed ? 'true' : 'false'} className={`w-full h-screen bg-[#0A0B10] text-zinc-100 overflow-hidden font-sans yk-desktop-layout ${
       isWideLandscapeScreen ? 'yk-tv-landscape' : ''
     } ${isRightPanelVisible ? 'yk-has-right-panel' : ''}`}>
       {/* Desktop & Tablet Sidebar */}
@@ -203,6 +210,15 @@ export default function Layout() {
                 <span className="text-xl font-bold tracking-tight text-white block leading-none">Yimly</span>
                 <span className="text-[10px] text-zinc-400 font-medium tracking-wider uppercase mt-1 block">Karaoke Studio</span>
               </div>
+              <button
+                type="button"
+                onClick={() => setSidebarCollapsed(value => !value)}
+                className="hidden lg:flex p-2 text-zinc-400 hover:text-[#F472B6] hover:bg-[#F472B6]/10 rounded-lg transition-colors"
+                title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+                aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+              >
+                {sidebarCollapsed ? <PanelLeftOpen className="w-4 h-4" /> : <PanelLeftClose className="w-4 h-4" />}
+              </button>
             </div>
           </div>
 
@@ -303,6 +319,8 @@ export default function Layout() {
               <Menu className="w-5 h-5" />
             </button>
           </div>
+
+        <YimlyHeader />
 
         {/* Centre content occupies the middle column; the compact player overlays only this area when right panel is hidden. */}
         <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[#0A0B10]">
