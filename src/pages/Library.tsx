@@ -557,6 +557,38 @@ export default function Library() {
     }
   };
 
+  // A search submitted from the global shell opens the external catalogue immediately,
+  // while the Library search state continues to provide local catalogue matches.
+  useEffect(() => {
+    const query = searchParams.get('q')?.trim();
+    if (tab !== 'songs' || !query) return;
+    let cancelled = false;
+    setSongsSourceTab('external');
+    setExternalSearch(query);
+    setExternalError(null);
+    setExternalDownloadMessage('');
+    setExternalSearchLoading(true);
+    fetch('/api/downloader/resolve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ urlOrQuery: query, offset: 0 }),
+    })
+      .then(async response => {
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || 'External search failed');
+        return Array.isArray(data.tracks) ? data.tracks : [];
+      })
+      .then(tracks => {
+        if (!cancelled) {
+          setExternalTracks(tracks);
+          if (!tracks.length) setExternalError('No external results found. Try another song or artist.');
+        }
+      })
+      .catch(error => { if (!cancelled) setExternalError(error?.message || 'External search failed'); })
+      .finally(() => { if (!cancelled) setExternalSearchLoading(false); });
+    return () => { cancelled = true; };
+  }, [tab, searchParams]);
+
   const handleExternalDownload = async (track: any) => {
     const key = `${normalizeExternalText(track.title)}|${normalizeExternalText(track.artist)}`;
     if (externalDownloadKey) return;
