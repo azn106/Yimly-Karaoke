@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { db } from '../db/index.js';
 import { settings, libraries, downloadJobs } from '../db/schema.js';
-import { eq } from 'drizzle-orm';
+import { eq, desc } from 'drizzle-orm';
 import { requireAuth, requireAdmin } from '../middleware/auth.js';
 import {
   downloadQueue,
@@ -148,6 +148,28 @@ router.post('/settings', requireAdmin, async (req, res) => {
     res.json({ message: 'Settings saved successfully' });
   } catch (error) {
     res.status(500).json({ error: 'Failed to save downloader settings' });
+  }
+});
+
+// Recent download queue for the authenticated user. Admins can see the shared queue.
+router.get('/jobs', async (req, res) => {
+  try {
+    const fields = {
+      id: downloadJobs.id,
+      playlistName: downloadJobs.playlistName,
+      status: downloadJobs.status,
+      totalCount: downloadJobs.totalCount,
+      completedCount: downloadJobs.completedCount,
+      failedCount: downloadJobs.failedCount,
+      createdAt: downloadJobs.createdAt,
+      updatedAt: downloadJobs.updatedAt,
+    };
+    const jobs = (req as any).user?.role === 'administrator'
+      ? await db.select(fields).from(downloadJobs).orderBy(desc(downloadJobs.createdAt)).limit(10)
+      : await db.select(fields).from(downloadJobs).where(eq(downloadJobs.userId, (req as any).user?.id)).orderBy(desc(downloadJobs.createdAt)).limit(10);
+    res.json({ jobs });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to fetch download queue' });
   }
 });
 
