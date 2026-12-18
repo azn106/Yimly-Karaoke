@@ -2296,6 +2296,9 @@ export default function Library() {
                       {externalTracks.map((track, index) => {
                         const key = `${normalizeExternalText(track.title)}|${normalizeExternalText(track.artist)}`;
                         const downloading = externalDownloadKey === key;
+                        const localMatch = searchResults.find(result => result.type === 'song'
+                          && normalizeExternalText(result.title) === normalizeExternalText(track.title)
+                          && normalizeExternalText(result.artist) === normalizeExternalText(track.artist));
                         const duration = Number(track.duration || 0);
                         const durationLabel = duration > 0 ? `${Math.floor(duration / 60)}:${String(Math.floor(duration % 60)).padStart(2, '0')}` : '';
                         return <div key={`${key}-${index}`} className="group flex items-center justify-between gap-2.5 border border-transparent bg-[#0D0E17] p-2.5 transition-colors hover:bg-[#1A1C2C] sm:p-3">
@@ -2309,11 +2312,12 @@ export default function Library() {
                                 <span className="truncate">{track.artist || 'Unknown Artist'}</span>
                                 {track.album && <span className="hidden truncate xl:inline">• {track.album}</span>}
                                 {durationLabel && <span className="shrink-0">• {durationLabel}</span>}
+                                <span className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide ${localMatch ? 'bg-emerald-500/10 text-emerald-400' : 'bg-white/5 text-zinc-500'}`}>{localMatch ? 'In library' : 'External'}</span>
                               </div>
                             </div>
                           </div>
-                          <button type="button" onClick={() => handleExternalDownload(track)} disabled={!!externalDownloadKey} title="Download into Library" className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${downloading ? 'border-[#F472B6]/30 bg-[#F472B6]/15 text-[#F9A8D4]' : 'border-[#F472B6]/30 bg-[#F472B6]/15 text-[#F472B6] hover:bg-[#F472B6] hover:text-white'}`}>
-                            {downloading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}{downloading ? 'Downloading' : 'DL & Add'}
+                          <button type="button" onClick={() => handleExternalDownload(track)} disabled={!!externalDownloadKey || !!localMatch} title={localMatch ? 'Already available in your Yimly library' : 'Download into Library'} className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${localMatch ? 'border-emerald-500/20 bg-emerald-500/10 text-emerald-400' : downloading ? 'border-[#F472B6]/30 bg-[#F472B6]/15 text-[#F9A8D4]' : 'border-[#F472B6]/30 bg-[#F472B6]/15 text-[#F472B6] hover:bg-[#F472B6] hover:text-white'}`}>
+                            {localMatch ? <Check className="h-3.5 w-3.5" /> : downloading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}{localMatch ? 'In Library' : downloading ? 'Downloading' : 'DL & Add'}
                           </button>
                         </div>;
                       })}
